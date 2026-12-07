@@ -14,7 +14,9 @@ ScreenCaptureKit → VideoToolbox H.264 or HEVC (helper, Swift)
 - **Codec:** HEVC when the viewer says it can play it both over WebRTC and with WebCodecs (it checks before connecting), otherwise H.264. It's fixed for the session; ⋯ → Video → H.264 forces H.264.
 - **WebRTC** carries the video as UDP over the tailnet, with a minimal jitter buffer on the phone (`jitterBufferTarget = 0`).
 - **Sound** (only when the viewer switches it on): ScreenCaptureKit's audio, encoded to Opus in 20 ms packets by AudioToolbox, on its own WebRTC track. None on the WebSocket fallback.
-- **Fallback:** if WebRTC can't connect, the same H.264 goes over the WebSocket and is decoded with WebCodecs.
+- **Fallback:** if WebRTC can't connect, the same H.264 goes over the WebSocket and is decoded with WebCodecs. The viewer acknowledges each frame's bytes (`fack`); the Mac keeps at most about 250 ms of video unacknowledged (at least 192 KB), and past that holds encoding and steps the bitrate down, so this path doesn't run seconds behind TCP's own queue.
+- **Pixel budget:** capture never exceeds 2560×1664 at 60 fps worth of pixels a second (twice the pixels per frame at 30 fps). Past that the low-latency encoder drops frames; 4K at 60 fps loses about one in five on an M2.
+- **Stall watchdog:** if WebRTC video keeps arriving but the `<video>` decoder shows nothing for 3 s, the viewer offers a fresh connection.
 
 ## Rate control
 
@@ -35,6 +37,8 @@ The encoder's bitrate is set four times a second by `rateCtl` (`ratectl.go`). Th
 **Pacing.** Each frame's packets leave at 2.5× the encoder's rate (at least 12 Mbit/s), after a first 10 packets that go at once (`sendLoop` in `rtc.go`). A typical frame fits in those and leaves the moment it is encoded; a keyframe is spread out instead of landing on the radio or a bottleneck as one burst, where its tail and everything behind it would be dropped. A connection's first keyframe goes unpaced. If frames wait for the pacer longer than 500 ms, that counts as a queue.
 
 **Keyframes are spaced by their airtime.** A keyframe asked for (a PLI, or the viewer's own `kf`) is made only if the last one was at least 300 ms ago *and* at least twice as long ago as it took to send at the current rate. On a slow link a 400 KB keyframe takes about a second to get through; asking for another before then only stacks them up.
+
+**Over a DERP relay** (TCP, shared) the maximum is 8 Mbit/s: anything above what it carries queues inside it, where the loss signal can't see it.
 
 **Retransmits.** Without a limit, every dip ended in a retransmit storm, about 3000 drops a second. `nackLimiter` caps resends: at most two per packet, at least 80 ms apart, and within 30% of the current bitrate.
 
@@ -62,6 +66,11 @@ A network switch (Wi-Fi ↔ 5G) breaks the WebRTC connection.
 - **WebSocket only as a last resort:** after two failed re-offers, video goes to the WebSocket.
 - **No stale video:** while WebRTC connects, the server holds WebSocket video back (`rtcFirst`), because over a relay it runs seconds behind.
 - **Leaving:** a viewer that leaves says `bye`, so the Mac's "Screen shared" panel clears at once.
+
+## Tried and not used
+
+- **A QP cap at low bitrates** (`MaxAllowedFrameQP`), to keep text from smearing. The low-latency encoder accepts it, but on scrolling text at 2–5 Mbit/s it keeps the cap by dropping frames: 3–4× fewer frames (for example 57 → 16 of 120 for H.264 at 5 Mbit/s), each much larger. Lower resolution (above) reads better at a far higher frame rate.
+- **`PrioritizeEncodingSpeedOverQuality`**: refused by the low-latency encoder (-12900). Every encoder property is now set through one helper that logs a refusal.
 
 ## How it was measured
 
