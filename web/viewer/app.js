@@ -788,8 +788,28 @@ function onEvent(ev) {
   }
 }
 
+// <video> path watchdog: bytes keep arriving but nothing is decoded (Safari's decoder can
+// wedge after a long dip). Three seconds of that: a fresh connection.
+const stallChk = { pc: null, bytes: 0, dec: 0, n: 0 };
+function checkDecodeStall() {
+  if (!pc || !rtcLive || directOn) { stallChk.n = 0; return; }
+  const conn = pc;
+  conn.getStats().then((rep) => rep.forEach((r) => {
+    if (r.type !== 'inbound-rtp' || r.kind !== 'video' || conn !== pc) return;
+    const fresh = stallChk.pc !== conn;
+    const stuck = !fresh && r.bytesReceived - stallChk.bytes > 20000 && r.framesDecoded === stallChk.dec;
+    Object.assign(stallChk, { pc: conn, bytes: r.bytesReceived, dec: r.framesDecoded, n: stuck ? stallChk.n + 1 : 0 });
+    if (stallChk.n >= 3) {
+      stallChk.n = 0;
+      dlog('decoder stalled: video arriving, nothing decoded for 3 s');
+      reofferRTC();
+    }
+  })).catch(() => {});
+}
+
 setInterval(() => {
   send({ t: 'ping', at: performance.now() });
+  checkDecodeStall();
   stats.fps = stats.frames; stats.frames = 0;
   if (stats.rec) recordStats();
   if (document.body.dataset.state === 'on') {
