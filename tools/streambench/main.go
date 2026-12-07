@@ -33,12 +33,14 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
 	"github.com/pion/ice/v4"
 	"github.com/pion/interceptor"
 	"github.com/pion/logging"
+	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 )
@@ -215,6 +217,7 @@ type bench struct {
 	rtcFirst, wsFirst time.Time
 	lastFrameAt  time.Time
 	kfPending    []time.Time
+	nacks        atomic.Int64 // lost packets asked for again (NACKed), counted per packet
 	kfRecover    []float64
 	rtts         []float64
 	frameArrival []time.Time
@@ -377,6 +380,7 @@ func (b *bench) startRTC() error {
 		}
 	}
 	reg := &interceptor.Registry{}
+	reg.Add(&nackCounterFactory{b: b}) // outermost: sees every RTCP packet the NACK generator writes
 	if err := webrtc.RegisterDefaultInterceptors(m, reg); err != nil {
 		return err
 	}
@@ -666,6 +670,7 @@ func (b *bench) finish() report {
 		b.rep.Floor = b.latWS[len(b.latWS)/4] // steady-state-ish (skips the startup burst)
 	}
 	b.rep.KFRecover = b.kfRecover
+	b.rep.NACKsent = b.nacks.Load()
 	b.rep.LossPct = b.seq.lossPct()
 	if len(b.rtts) > 0 {
 		b.rep.InputRTT = map[string]float64{"p50": pct(b.rtts, .5), "p95": pct(b.rtts, .95)}
@@ -783,4 +788,29 @@ func requestTestCookie(dir string) string {
 func tailscaleIP() string {
 	ip, _ := exec.Command("tailscale", "ip", "-4").Output()
 	return strings.TrimSpace(string(ip))
+}
+
+// nackCounterFactory counts the packets the receiver asks to have resent, as nacks_sent.
+type nackCounterFactory struct{ b *bench }
+
+func (f *nackCounterFactory) NewInterceptor(string) (interceptor.Interceptor, error) {
+	return &nackCounter{b: f.b}, nil
+}
+
+type nackCounter struct {
+	interceptor.NoOp
+	b *bench
+}
+
+func (c *nackCounter) BindRTCPWriter(w interceptor.RTCPWriter) interceptor.RTCPWriter {
+	return interceptor.RTCPWriterFunc(func(pkts []rtcp.Packet, attr interceptor.Attributes) (int, error) {
+		for _, p := range pkts {
+			if n, ok := p.(*rtcp.TransportLayerNack); ok {
+				for _, pair := range n.Nacks {
+					c.b.nacks.Add(int64(len(pair.PacketList())))
+				}
+			}
+		}
+		return w.Write(pkts, attr)
+	})
 }
