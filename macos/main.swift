@@ -122,19 +122,30 @@ final class Encoder {
             event(["t": "error", "msg": "encoder create failed (\(st))"])
             return
         }
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel,
-                             value: hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_ConstrainedHigh_AutoLevel)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: fps as CFNumber)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 30 as CFNumber)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanTrue)
+        // (No PrioritizeEncodingSpeedOverQuality: the low-latency encoder refuses it, -12900.)
+        set(s, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue)
+        set(s, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)
+        set(s, kVTCompressionPropertyKey_ProfileLevel,
+            hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_ConstrainedHigh_AutoLevel)
+        set(s, kVTCompressionPropertyKey_ExpectedFrameRate, fps as CFNumber)
+        set(s, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, 30 as CFNumber)
         VTCompressionSessionPrepareToEncodeFrames(s)
         session = s
         lastConfig = nil
         forceKey = true
         boosted = false
         setBitrate(bitrate)
+    }
+
+    private var refused = Set<String>()
+
+    /// Sets one encoder property and says so, once, if the encoder refuses it: a refused
+    /// property is otherwise silent, and a setting that does nothing looks like one that works.
+    private func set(_ s: VTCompressionSession, _ key: CFString, _ value: CFTypeRef) {
+        let st = VTSessionSetProperty(s, key: key, value: value)
+        if st != noErr, refused.insert(key as String).inserted {
+            log("encoder refused \(key) (\(st))")
+        }
     }
 
     /// The next keyframe carries the decoder config again (for a viewer that just reconnected).
@@ -148,7 +159,7 @@ final class Encoder {
         dlog("encoder bitrate \(bitrate / 1000) kbps")
         guard let s = session else { return }
         boosted = false
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: bitrate as CFNumber)
+        set(s, kVTCompressionPropertyKey_AverageBitRate, bitrate as CFNumber)
     }
 
     /// More bits for the few frames that sharpen a still screen: the link is idle then, and
@@ -157,7 +168,7 @@ final class Encoder {
         guard on != boosted, let s = session else { return }
         boosted = on
         let bps = on ? min(bitrate * 5 / 2, 50_000_000) : bitrate
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: bps as CFNumber)
+        set(s, kVTCompressionPropertyKey_AverageBitRate, bps as CFNumber)
     }
 
     func encode(_ pb: CVPixelBuffer, pts: CMTime) {
