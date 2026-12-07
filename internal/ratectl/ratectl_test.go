@@ -271,3 +271,37 @@ func TestNackLimiter(t *testing.T) {
 		t.Fatalf("a storm of 300 asks: resent %d, want ≤ the 30/s budget", len(got))
 	}
 }
+
+// A queue that jumps in one sample is a sudden capacity drop: cut hard at once and say
+// so (Severe), rather than wait a tick for it to read as deep.
+func TestRateQueueJump(t *testing.T) {
+	c := New(500_000, 20_000_000, 16_000_000)
+	now := time.Unix(1_000_000, 0)
+	c.Step(Sample{Now: now, QueueMs: 5, SentBps: 16_000_000})
+	r := c.Step(Sample{Now: now.Add(tick), QueueMs: 175, SentBps: 16_000_000})
+	if !c.Severe || r != 4_000_000 {
+		t.Errorf("queue 5 → 175 ms: rate %d severe %v, want 4M and severe", r, c.Severe)
+	}
+	if c.Step(Sample{Now: now.Add(2 * tick), QueueMs: 20}); c.Severe {
+		t.Error("severe after the queue drained")
+	}
+}
+
+// Loss reported just after a cut that already drained the queue is about the overflow
+// that cut answered: it must not cut again.
+func TestRateStaleLoss(t *testing.T) {
+	c := New(500_000, 20_000_000, 16_000_000)
+	now := time.Unix(1_000_000, 0)
+	c.Step(Sample{Now: now, QueueMs: 5})
+	cut := c.Step(Sample{Now: now.Add(tick), QueueMs: 400})
+	if r := c.Step(Sample{Now: now.Add(3 * tick), QueueMs: 10, Loss: 0.6}); r < cut {
+		t.Errorf("stale loss cut again: %d after %d", r, cut)
+	}
+	// The same loss with the queue still deep is real.
+	c = New(500_000, 20_000_000, 16_000_000)
+	c.Step(Sample{Now: now, QueueMs: 5})
+	cut = c.Step(Sample{Now: now.Add(tick), QueueMs: 400})
+	if r := c.Step(Sample{Now: now.Add(3 * tick), QueueMs: 450, Loss: 0.6}); r >= cut {
+		t.Errorf("loss with a deep queue didn't cut: %d after %d", r, cut)
+	}
+}

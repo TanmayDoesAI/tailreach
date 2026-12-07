@@ -27,6 +27,11 @@ type Controller struct {
 	lastUp     time.Time
 	lastJump   time.Time // last recovery jump to good: a cut right after it means good is stale
 	jumpFrom   int64     // the rate that was clean before that jump
+	lastQ      int64     // the previous sample's queue (-1 = none)
+
+	// Severe is true after a Step that saw a deep or fast-filling queue:
+	// worth holding back encoding until it drains, not just encoding less.
+	Severe bool
 }
 
 type Sample struct {
@@ -41,7 +46,9 @@ const (
 	QueueSevere    = 300 // ms: cut harder
 	lossCongested  = 0.05
 	lossSevere     = 0.15
-	cutEvery       = 400 * time.Millisecond // let a cut take effect before judging again
+	cutEvery       = 400 * time.Millisecond  // let a cut take effect before judging again
+	queueJump      = 150                     // ms the queue grew by in one sample: a sudden drop in capacity
+	staleLoss      = 1200 * time.Millisecond // loss reported this soon after a cut that drained the queue predates it
 	goodAfter      = 2 * time.Second
 	recoverAfter   = 600 * time.Millisecond // clean this long before jumping back up
 	recoverEvery   = 400 * time.Millisecond
@@ -53,13 +60,24 @@ const (
 )
 
 func New(min, max, start int64) *Controller {
-	return &Controller{min: min, Max: max, rate: start}
+	return &Controller{min: min, Max: max, rate: start, lastQ: -1}
 }
 
 // Step takes one sample (four a second) and returns the encoder bitrate.
 func (c *Controller) Step(s Sample) int64 {
+	if s.Loss > 0 && !c.lastCut.IsZero() && s.Now.Sub(c.lastCut) < staleLoss && s.QueueMs >= 0 && s.QueueMs <= queueCongested {
+		// Receiver reports come about a second apart: this loss is from the overflow the
+		// last cut already answered (the queue has drained since). Cutting again for it
+		// would take the rate far below what the path carries.
+		s.Loss = 0
+	}
+	// A queue that grew this much in one sample means the capacity just fell a long way
+	// (5G handover, a dip): it will be deep by the next sample. Act now.
+	jumped := c.lastQ >= 0 && s.QueueMs-c.lastQ > queueJump
+	c.lastQ = s.QueueMs
 	congested := s.QueueMs > queueCongested || s.Loss > lossCongested
-	severe := s.QueueMs > QueueSevere || s.Loss > lossSevere
+	severe := s.QueueMs > QueueSevere || s.Loss > lossSevere || jumped
+	c.Severe = s.QueueMs > QueueSevere || jumped // loss alone may be the radio, not a queue
 
 	if congested {
 		news := !c.cleanSince.IsZero() || c.lastCut.IsZero() // first congested sample after a clean stretch
