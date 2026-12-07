@@ -25,10 +25,16 @@ The encoder's bitrate is set four times a second by `rateCtl` (`ratectl.go`). Th
 - **Loss:** from the phone's RTCP receiver reports, counted once per report.
 
 **Behaviour**
-- **Cut fast** on a queue (80 ms) or loss (5%): × 0.75, or × 0.25 when severe (300 ms, 15%).
+- **Cut fast** on a queue (80 ms) or loss (5%): × 0.75, or × 0.25 when severe (300 ms, 15%, or a queue that grew by 150 ms in one sample: capacity just fell a long way).
+- **Loss is counted once.** A receiver report that arrives within 1.2 s of a cut, after the queue has drained, is about the overflow that cut already answered, and is ignored.
+- **Hold encoding while the path drains.** On a severe queue the server tells the helper `{"t":"hold","ms":600}` (server-only, renewed every tick, lapses by itself) and frames are skipped *before* the encoder until the queue is under 100 ms. Frames made meanwhile would only wait behind the queue; skipped before encoding they cost nothing, since the next frame is coded against the last one sent, so no keyframe is needed after.
 - **Remember the last good rate.** When a dip clears, jump straight back to it rather than crawling up from the floor. A jump that immediately fails lowers the remembered rate.
 - **Probe gently near the last limit:** × 1.2 per second, × 1.05 near where the last cut happened.
-- **Floor and start:** 500 kbit/s floor, 3 Mbit/s start, up to what the viewer asks for (20 Mbit/s by default).
+- **Floor and start:** 500 kbit/s floor, 3 Mbit/s start, up to what the viewer asks for (20 Mbit/s by default). A reconnect over a path seen in the last 30 minutes (same viewer; same direct address, peer relay or DERP region) starts at 70% of the rate it last ran clean at (`ratecache.go`, memory only), not at 3 Mbit/s again.
+
+**Pacing.** Each frame's packets leave at 2.5× the encoder's rate (at least 12 Mbit/s), after a first 10 packets that go at once (`sendLoop` in `rtc.go`). A typical frame fits in those and leaves the moment it is encoded; a keyframe is spread out instead of landing on the radio or a bottleneck as one burst, where its tail and everything behind it would be dropped. A connection's first keyframe goes unpaced. If frames wait for the pacer longer than 500 ms, that counts as a queue.
+
+**Keyframes are spaced by their airtime.** A keyframe asked for (a PLI, or the viewer's own `kf`) is made only if the last one was at least 300 ms ago *and* at least twice as long ago as it took to send at the current rate. On a slow link a 400 KB keyframe takes about a second to get through; asking for another before then only stacks them up.
 
 **Retransmits.** Without a limit, every dip ended in a retransmit storm, about 3000 drops a second. `nackLimiter` caps resends: at most two per packet, at least 80 ms apart, and within 30% of the current bitrate.
 

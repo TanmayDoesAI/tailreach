@@ -16,6 +16,8 @@
 //             without restarting capture. Only tailreach's rate control sends it (a low
 //             bitrate reads better with fewer pixels); viewers can't. "start" carries the
 //             current one as "scale".
+//             {"t":"hold","ms":600} encodes nothing for that long (0 ends it): the path is
+//             backed up. Also only from tailreach's rate control.
 import AppKit
 import ApplicationServices
 import AVFoundation
@@ -338,6 +340,24 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var fullW = 0, fullH = 0 // the size the viewer asked for: scale never goes above it
     private var scale = 1.0
     private var retries = 0
+    private var holdUntil: CFTimeInterval = 0 // no encoding before this (see hold)
+    private var held = 0                      // frames not encoded because of a hold
+
+    /// While the path is backed up (tailreach sees a deep queue), frames that would only
+    /// queue behind it aren't encoded at all. Skipping a frame before the encoder costs
+    /// nothing: the next one is coded against the last one sent, so no keyframe is needed
+    /// after. It lasts ms and lapses unless renewed, so a hold can never outlive its reason.
+    func hold(ms: Double) {
+        q.async {
+            self.holdUntil = ms > 0 ? CACurrentMediaTime() + min(ms, 2000) / 1000 : 0
+            if ms <= 0, self.held > 0 {
+                dlog("hold over: \(self.held) frames not encoded")
+                self.held = 0
+                self.encodeNowIfIdle()
+            }
+        }
+    }
+    private var holding: Bool { CACurrentMediaTime() < holdUntil }
 
     /// macOS's capture service sometimes drops a session (it's busy, or the Mac is hot).
     /// Start it again a few times, backing off, while someone is still watching.
@@ -361,6 +381,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         // Same settings and still running (a viewer coming back): just send a fresh keyframe.
         wanted = (maxW, maxH, fps, cursor, display, hevc, sound)
         self.scale = scale
+        q.sync { holdUntil = 0 } // a new viewer: whatever held the last one's path is gone
         let p = [maxW, maxH, fps, cursor ? 1 : 0, Int(display), hevc ? 1 : 0, sound ? 1 : 0]
         if stream != nil, p == params {
             dlog("start: same settings, still capturing: fresh keyframe only")
@@ -492,6 +513,10 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         lastPB = pb
         lastFrameAt = Date()
         refinements = 0
+        if holding {
+            held += 1
+            return
+        }
         #if DEBUG_LOG
         lag.add(capture: (CMClockGetTime(CMClockGetHostTimeClock()) - sb.presentationTimeStamp).seconds)
         #endif
@@ -517,7 +542,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         let t = DispatchSource.makeTimerSource(queue: q)
         t.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(100))
         t.setEventHandler { [weak self] in
-            guard let self, let pb = self.lastPB else { return }
+            guard let self, let pb = self.lastPB, !self.holding else { return }
             let idle = Date().timeIntervalSince(self.lastFrameAt)
             if (idle > 0.2 && self.refinements < 4) || self.enc.forceKey {
                 self.refinements += 1
@@ -535,7 +560,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     /// A still screen produces no frames; answer a keyframe request right away from the
     /// last one instead of waiting for the refinement timer.
     private func encodeNowIfIdle() {
-        guard let pb = lastPB, Date().timeIntervalSince(lastFrameAt) > 0.05 else { return }
+        guard let pb = lastPB, !holding, Date().timeIntervalSince(lastFrameAt) > 0.05 else { return }
         enc.encode(pb, pts: CMClockGetTime(CMClockGetHostTimeClock()))
     }
     func setBitrate(_ bps: Int) { q.async { self.enc.setBitrate(bps) } }
@@ -890,6 +915,7 @@ func handle(_ c: [String: Any]) {
             event(["t": "diag", "accessibility": AXIsProcessTrusted(), "screen": CGPreflightScreenCaptureAccess()])
         }
     case "br": capture.setBitrate(Int(num(c["bps"])))
+    case "hold": capture.hold(ms: num(c["ms"])) // sent by tailreach only (never forwarded from a viewer)
     case "scale": let f = scaleFactor(num(c["f"])); Task { await capture.setScale(f) }
     case "abs": inputQ.async { input.moveAbs(num(c["x"]), num(c["y"]), mods: mods) }
     case "rel": inputQ.async { input.moveRel(num(c["dx"]), num(c["dy"]), mods: mods) }

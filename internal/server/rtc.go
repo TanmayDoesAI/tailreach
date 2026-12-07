@@ -86,10 +86,35 @@ type rtcSession struct {
 	lastRTP uint32
 	started bool
 	lastKF  time.Time
+	kfBytes int  // size of the last keyframe: how long the next one will take to send
+	keySent bool // the connection's first keyframe has gone out
+
+	sendq   chan pacedFrame // frames waiting for the pacer (sendLoop)
+	backlog atomic.Int64    // bytes queued for the pacer and not yet sent
 }
 
-// Keyframes are expensive; heavy loss can ask for one per packet. One per this long is plenty.
+// Keyframes are expensive; heavy loss can ask for one per packet. One per this long is the
+// least, and more apart on a slow link: see keyframeDue.
 const keyframeEvery = 300 * time.Millisecond
+
+// Pacing: each frame's packets leave at paceFactor times the encoder's rate (never under
+// paceMin), after a first paceBurst bytes that go at once. A typical frame fits in the burst
+// and leaves as soon as it is encoded; a keyframe, or a big frame on a slow link, is spread
+// out instead of hitting the radio's buffer (5G) or the bottleneck as one burst, where its
+// tail and the packets behind it would be dropped.
+//
+// A connection's first keyframe goes out unpaced: nothing else is in flight then, and it is
+// what the viewer is waiting to see.
+const (
+	paceFactor = 2.5
+	paceMin    = 12_000_000 // bit/s: a keyframe at a low rate still arrives within a few hundred ms
+	paceBurst  = 10 * 1200  // bytes: ten full packets
+)
+
+type pacedFrame struct {
+	pkts    []*rtp.Packet
+	unpaced bool
+}
 
 // newRTC answers the browser's offer, with HEVC video if hevc (the viewer asked for it,
 // having checked it can decode it), else H.264, and Opus sound if sound. onKeyframe is
@@ -133,7 +158,7 @@ func (a *app) newRTC(offer string, hevc, sound bool, onKeyframe, onConnected, on
 	// Only what the stream uses: NACK retransmits (trimmed by nackLimiter) and RTCP reports,
 	// whose loss figure feeds the rate controller. No congestion-control interceptor (GCC,
 	// transport-cc): Controller reads the queue directly, and those would cost work per packet.
-	// No pacer either: each frame goes out the moment it's encoded.
+	// Pacing is our own (sendLoop): pion's pacer only comes with its congestion control.
 	reg := &interceptor.Registry{}
 	reg.Add(ratectl.NackLimiterFactory{RateBps: &s.rateBps}) // ahead of the NACK responder: trims its work
 	if err := webrtc.ConfigureNack(m, reg); err != nil {
@@ -180,6 +205,8 @@ func (a *app) newRTC(offer string, hevc, sound bool, onKeyframe, onConnected, on
 	}
 	s.pkt = rtp.NewPacketizer(1200, 0, 0, payloader, rtp.NewRandomSequencer(), 90000)
 	s.baseRTP = randUint32()
+	s.sendq = make(chan pacedFrame, 256)
+	go s.sendLoop()
 	go func() { // keyframe requests from the browser (decoder reset, heavy loss)
 		for {
 			pkts, _, err := sender.ReadRTCP()
@@ -196,12 +223,7 @@ func (a *app) newRTC(offer string, hevc, sound bool, onKeyframe, onConnected, on
 				}
 				switch p.(type) {
 				case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
-					s.mu.Lock()
-					due := time.Since(s.lastKF) >= keyframeEvery
-					if due {
-						s.lastKF = time.Now()
-					}
-					s.mu.Unlock()
+					due := s.keyframeDue()
 					dlog("keyframe request from the viewer (%T), sent: %v", p, due)
 					if due {
 						onKeyframe()
@@ -307,6 +329,8 @@ func (s *rtcSession) writeFrame(msg []byte) error {
 	if !s.started {
 		s.started, s.basePTS = true, pts
 	}
+	first := key && !s.keySent // the frame the viewer can start from
+	s.keySent = s.keySent || key
 	ts := s.baseRTP + uint32((pts-s.basePTS)*90/1000) // wraps naturally
 	if pts < s.basePTS || (ts-s.lastRTP > 1<<31 && s.lastRTP != 0) {
 		ts = s.lastRTP + 1 // never step backwards
@@ -320,17 +344,85 @@ func (s *rtcSession) writeFrame(msg []byte) error {
 		}
 	}
 	annexB = appendAnnexB(annexB, msg[10:])
+	if key {
+		s.kfBytes = len(annexB)
+	}
 	pkts := s.pkt.Packetize(annexB, 0)
 	s.mu.Unlock()
 	s.sentBytes.Add(int64(len(annexB)))
 	s.sentTotal.Add(int64(len(annexB)))
+	size := 0
 	for _, p := range pkts {
 		p.Timestamp = ts
-		if err := s.track.WriteRTP(p); err != nil {
-			return err
-		}
+		size += len(p.Payload)
+	}
+	s.backlog.Add(int64(size))
+	select {
+	case s.sendq <- pacedFrame{pkts, first}:
+	case <-s.done:
 	}
 	return nil
+}
+
+// keyframeDue says whether a keyframe asked for now (lost packets, a decoder reset) should be
+// made, and if so counts it as made. Not within keyframeEvery of the last one, nor within
+// twice the time the last one took to send at the current rate: on a slow link a keyframe
+// takes most of a second to get through, and asking for the next one before it has (its own
+// packets arriving late read as loss) only piles keyframes up behind each other.
+func (s *rtcSession) keyframeDue() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	gap := keyframeEvery
+	if r := s.rateBps.Load(); r > 0 {
+		gap = max(gap, time.Duration(int64(s.kfBytes)*8*2*int64(time.Second)/r))
+	}
+	if time.Since(s.lastKF) < gap {
+		return false
+	}
+	s.lastKF = time.Now()
+	return true
+}
+
+// sendLoop sends the frames writeFrame queues, paced (see paceFactor). Frames are never
+// dropped here: each one is a reference for the next.
+func (s *rtcSession) sendLoop() {
+	var tokens float64 = paceBurst // bytes that may go now
+	last := time.Now()
+	for {
+		var f pacedFrame
+		select {
+		case <-s.done:
+			return
+		case f = <-s.sendq:
+		}
+		for _, p := range f.pkts {
+			n := float64(len(p.Payload) + 12)
+			for !f.unpaced {
+				now := time.Now()
+				rate := s.paceBps() / 8 // bytes/s
+				tokens = min(paceBurst, tokens+now.Sub(last).Seconds()*rate)
+				last = now
+				if tokens >= n || tokens >= paceBurst {
+					break
+				}
+				time.Sleep(time.Duration((n - tokens) / rate * float64(time.Second)))
+			}
+			tokens -= n
+			s.backlog.Add(-int64(len(p.Payload)))
+			if err := s.track.WriteRTP(p); err != nil {
+				dlog("webrtc write: %v", err)
+			}
+		}
+	}
+}
+
+func (s *rtcSession) paceBps() float64 {
+	return max(paceMin, paceFactor*float64(s.rateBps.Load()))
+}
+
+// paceBacklogMs is how long what's waiting for the pacer will take to go out.
+func (s *rtcSession) paceBacklogMs() int64 {
+	return int64(float64(s.backlog.Load()*8*1000) / s.paceBps())
 }
 
 // writeAudio takes a helper audio message ([4][u64 µs][Opus packet], 20 ms) and sends it.

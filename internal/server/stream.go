@@ -33,6 +33,13 @@ const (
 	rtcMinBitrate = 500_000   // WebRTC path: the encoder's own floor
 	rtcStartRate  = 3_000_000 // safe on any 5G; Wi-Fi climbs from here within seconds
 	backlogHigh   = 8         // queued frames before we call the link congested (~130 ms at 60 fps)
+
+	// Frames waiting for the WebRTC pacer longer than this count as a queue on the path.
+	// A keyframe alone can wait a few hundred ms at a low rate; this is past that.
+	paceBacklogCongested = 500
+
+	// A hold (encoding paused while the path is backed up) ends once the queue is under this, ms.
+	holdRelease = 100
 )
 
 // Commands a browser may send through to the capture helper.
@@ -320,11 +327,18 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		t := time.NewTicker(250 * time.Millisecond)
 		defer t.Stop()
-		ctl := ratectl.New(rtcMinBitrate, maxBitrate.Load(), rtcStartRate)
+		var ctl *ratectl.Controller
+		var key string // the viewer's path, for the rate it ran clean at (ratecache.go)
+		defer func() {
+			if ctl != nil {
+				rememberGoodRate(key, ctl.Good)
+			}
+		}()
 		sc := ratectl.NewScaler()
 		var cur *rtcSession
 		var sent [4]int64 // sentTotal at each of the last four ticks
 		var rrSeen int64  // the receiver report last taken into account
+		holding := false  // encoding held while the path drains
 		for i := 0; ; i++ {
 			select {
 			case <-ctx.Done():
@@ -340,14 +354,44 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 				for j := range sent {
 					sent[j] = s.sentTotal.Load()
 				}
+				if ctl != nil {
+					rememberGoodRate(key, ctl.Good)
+				}
+				if k := a.rateKey(ctx, viewer, r.RemoteAddr); ctl == nil || k != key {
+					// First connection, or a new path: start where this path last ran clean.
+					key = k
+					start := min(maxBitrate.Load(), startRateFor(key))
+					ctl = ratectl.New(rtcMinBitrate, maxBitrate.Load(), start)
+					dlog("rate control starts at %d kbps", start/1000)
+					bitrate.Store(start)
+					toHelper(map[string]any{"t": "br", "bps": start})
+				}
+			}
+			if i%8 == 0 && ctl.Good > 0 {
+				rememberGoodRate(key, ctl.Good)
 			}
 			total := s.sentTotal.Load()
 			sentBps := (total - sent[i%4]) * 8 // over the last second
 			sent[i%4] = total
 			ctl.Max = maxBitrate.Load()
 			q, loss := s.queueMs(), s.newLoss(&rrSeen)
+			if b := s.paceBacklogMs(); b > paceBacklogCongested && b > q {
+				q = b // frames are waiting on our side faster than they can go: as good as a queue on the path
+			}
 			br := ctl.Step(ratectl.Sample{Now: time.Now(), QueueMs: q, Loss: loss, SentBps: sentBps})
 			s.rateBps.Store(br)
+			// A deep queue (or no probe replies at all): hold off encoding until it drains.
+			// Frames made now would only wait behind it and arrive late; skipped before the
+			// encoder they cost nothing (see hold in main.swift). Renewed every tick, it
+			// lapses by itself if this loop stops.
+			if ctl.Severe || (holding && q > holdRelease) {
+				holding = true
+				toHelper(map[string]any{"t": "hold", "ms": 600})
+			} else if holding {
+				holding = false
+				dlog("hold over (queue %d ms)", q)
+				toHelper(map[string]any{"t": "hold", "ms": 0})
+			}
 			ctlState.Store(map[string]any{"q": q, "loss": loss, "good": ctl.Good, "cutAt": ctl.CutAt, "sentBps": sentBps})
 			if d := br - bitrate.Load(); d > br/20 || -d > br/20 {
 				dlog("rate %d → %d kbps (queue %d ms, loss %.0f%%, sent %d kbps, last good %d kbps)",
@@ -476,6 +520,9 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 			if s, ok := c["s"].(string); ok && len(s) > limit {
 				return
 			}
+			if s := viaRTC(); t == "kf" && s != nil && !s.keyframeDue() {
+				return // one is on its way, or the link is still busy with the last one
+			}
 			toHelper(c)
 		}
 	}
@@ -539,6 +586,7 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 				push(outMsg{typ: websocket.MessageText, data: jsonMsg(map[string]any{"t": "rtc-failed"})})
 				continue
 			}
+			sess.rateBps.Store(bitrate.Load()) // the pacer's rate until the controller's first step
 			rtc.Store(sess)
 			push(outMsg{typ: websocket.MessageText, data: jsonMsg(map[string]any{"t": "rtc-answer", "sdp": answer})})
 		case t == "rtc-off":
