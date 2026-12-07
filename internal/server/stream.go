@@ -388,6 +388,9 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 			sentBps := (total - sent[i%4]) * 8 // over the last second
 			sent[i%4] = total
 			ctl.Max = maxBitrate.Load()
+			if strings.Contains(key, "|relay|") {
+				ctl.Max = min(ctl.Max, derpMaxBitrate) // a TCP relay: less to queue in it
+			}
 			q, loss := s.queueMs(), s.newLoss(&rrSeen)
 			if b := s.paceBacklogMs(); b > paceBacklogCongested && b > q {
 				q = b // frames are waiting on our side faster than they can go: as good as a queue on the path
