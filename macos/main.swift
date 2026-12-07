@@ -83,15 +83,17 @@ private let dlogTime: DateFormatter = { let f = DateFormatter(); f.dateFormat = 
 #if DEBUG_LOG
 final class Lag {
     private var cap: [Double] = [], enc: [Double] = [], at = Date()
+    private var dropped = 0
     private let lock = NSLock()
-    func add(capture: Double? = nil, encode: Double? = nil) {
+    func add(capture: Double? = nil, encode: Double? = nil, drop: Bool = false) {
         lock.lock(); defer { lock.unlock() }
+        if drop { dropped += 1 }
         if let capture { cap.append(capture * 1000) }
         if let encode { enc.append(encode * 1000) }
         guard Date().timeIntervalSince(at) > 2 else { return }
         func p(_ a: [Double], _ f: Double) -> Int { a.isEmpty ? -1 : Int(a.sorted()[min(a.count - 1, Int(f * Double(a.count)))]) }
-        dlog("lag ms: capture p50 \(p(cap, 0.5)) p95 \(p(cap, 0.95)) · encode p50 \(p(enc, 0.5)) p95 \(p(enc, 0.95)) · \(cap.count / 2) fps")
-        cap = []; enc = []; at = Date()
+        dlog("lag ms: capture p50 \(p(cap, 0.5)) p95 \(p(cap, 0.95)) · encode p50 \(p(enc, 0.5)) p95 \(p(enc, 0.95)) · \(cap.count / 2) fps · \(dropped) dropped by the encoder")
+        cap = []; enc = []; dropped = 0; at = Date()
     }
 }
 let lag = Lag()
@@ -192,7 +194,12 @@ final class Encoder {
         #endif
         VTCompressionSessionEncodeFrame(s, imageBuffer: pb, presentationTimeStamp: pts, duration: .invalid,
                                         frameProperties: props, infoFlagsOut: nil) { [weak self] status, _, sb in
-            guard status == noErr, let sb else { return }
+            guard status == noErr, let sb else {
+                #if DEBUG_LOG
+                lag.add(drop: true) // the rate control skipped it (no sample buffer)
+                #endif
+                return
+            }
             #if DEBUG_LOG
             lag.add(encode: CACurrentMediaTime() - t0)
             #endif
@@ -323,6 +330,11 @@ final class AudioEncoder {
 
 // MARK: - Capture (ScreenCaptureKit)
 
+/// The most pixels a second the stream captures and encodes: a 2560x1664 screen at 60 fps,
+/// which an M2's encoder keeps up with in low-latency mode (about 10 ms a frame). Bigger
+/// asks (a 4K display, a large iPad) are scaled to fit; at 30 fps twice the pixels fit.
+let maxPixelRate = 2560.0 * 1664 * 60
+
 final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     let q = DispatchQueue(label: "capture", qos: .userInteractive)
     let audioQ = DispatchQueue(label: "audio", qos: .userInteractive)
@@ -407,7 +419,14 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             let scale = Double(filter.pointPixelScale)
             let nativeW = Double(filter.contentRect.width) * scale
             let nativeH = Double(filter.contentRect.height) * scale
-            let f = min(1.0, Double(maxW) / nativeW, Double(maxH) / nativeH)
+            var f = min(1.0, Double(maxW) / nativeW, Double(maxH) / nativeH)
+            // No more pixels a second than the encoder keeps up with in low-latency mode:
+            // past that it drops frames (4K at 60 fps loses about one in five on an M2).
+            let px = nativeW * f * nativeH * f * Double(fps)
+            if px > maxPixelRate {
+                f *= (maxPixelRate / px).squareRoot()
+                dlog("capture size capped at \(Int(nativeW * f))x\(Int(nativeH * f)) for \(fps) fps")
+            }
             fullW = Int(nativeW * f) & ~1
             fullH = Int(nativeH * f) & ~1
             let (w, h) = scaled()
