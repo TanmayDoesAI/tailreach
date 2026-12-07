@@ -40,6 +40,14 @@ const (
 
 	// A hold (encoding paused while the path is backed up) ends once the queue is under this, ms.
 	holdRelease = 100
+
+	// WebSocket fallback: unacknowledged video allowed, as time at the current bitrate (but
+	// never under wsInflightMin bytes, one keyframe's worth at a low rate).
+	wsInflightMs  = 250
+	wsInflightMin = 192 << 10
+
+	// Over a DERP relay (TCP, shared with everyone else using it) the stream's maximum is this.
+	derpMaxBitrate = 8_000_000
 )
 
 // Commands a browser may send through to the capture helper.
@@ -53,7 +61,7 @@ var allowedCmds = map[string]bool{
 // What a view-only guest may send: keeping the stream going, nothing that reaches the
 // Mac's input, clipboard, files or displays. Everything else is dropped (deny by default).
 var viewOnlyCmds = map[string]bool{
-	"kf": true, "resend": true, "ping": true, "spong": true, "bye": true, "vstats": true, "dlog": true,
+	"kf": true, "resend": true, "ping": true, "spong": true, "bye": true, "vstats": true, "dlog": true, "fack": true,
 }
 
 // mayForward is forward's first check: may this viewer send command t at all?
@@ -194,9 +202,12 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 		holdWS     atomic.Bool  // the viewer is connecting WebRTC: no video on the WebSocket meanwhile
 		hevc       atomic.Bool  // the viewer asked for HEVC (it checked it can decode it)
 		sound      atomic.Bool  // the viewer turned sound on (WebRTC only)
+		wsSent     atomic.Int64 // video bytes written to the WebSocket
+		wsAcked    atomic.Int64 // ...and acknowledged by the viewer (fack); -1 = it doesn't ack
 		scalePct   atomic.Int64 // capture size, % of what the viewer asked for (see ratectl/scale.go)
 	)
 	scalePct.Store(100)
+	wsAcked.Store(-1)
 	bitrate.Store(rtcStartRate)
 	maxBitrate.Store(20_000_000)
 
@@ -316,6 +327,9 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				sentBytes.Add(int64(len(m.data)))
+				if m.typ == websocket.MessageBinary && len(m.data) > 0 && m.data[0] == 2 {
+					wsSent.Add(int64(len(m.data)))
+				}
 			}
 		}
 	}()
@@ -410,6 +424,44 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	// WebSocket fallback: keep at most about a round trip of video unacknowledged. TCP hides
+	// its own queue, so without acks a slow link only showed up once eight frames had piled
+	// up on our side, seconds behind. Past the limit, encoding holds (as on WebRTC) and the
+	// bitrate steps down; viewers that don't ack keep the old backlog check only.
+	go func() {
+		t := time.NewTicker(100 * time.Millisecond)
+		defer t.Stop()
+		holding := false
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			}
+			acked := wsAcked.Load()
+			if acked < 0 || viaRTC() != nil || holdWS.Load() {
+				continue
+			}
+			inflight := wsSent.Load() - acked
+			limit := max(wsInflightMin, bitrate.Load()/8*wsInflightMs/1000)
+			switch {
+			case inflight > limit:
+				if !holding {
+					dlog("websocket: %d KB unacknowledged, holding encoding", inflight>>10)
+					congested.Store(true)
+					br := max(minBitrate, bitrate.Load()*3/4)
+					bitrate.Store(br)
+					toHelper(map[string]any{"t": "br", "bps": br})
+				}
+				holding = true
+				toHelper(map[string]any{"t": "hold", "ms": 300})
+			case holding && inflight < limit/2:
+				holding = false
+				toHelper(map[string]any{"t": "hold", "ms": 0})
+			}
+		}
+	}()
+
 	// Every second: report stats; after a calm stretch, nudge the bitrate back up.
 	go func() {
 		t := time.NewTicker(time.Second)
@@ -469,6 +521,10 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 				if at, ok := c["at"].(float64); ok {
 					s.pong(at)
 				}
+			}
+		case t == "fack": // the viewer has this many WebSocket video bytes (see wsHold below)
+			if b, ok := c["b"].(float64); ok {
+				wsAcked.Store(int64(b))
 			}
 		case t == "bye": // the viewer is leaving (page hidden or closed): end now, not at a timeout
 			dlog("viewer said bye")

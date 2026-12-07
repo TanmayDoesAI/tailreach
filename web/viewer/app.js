@@ -286,7 +286,7 @@ function stoppedOnMac(reason) {
 // messages (start, clipboard, WebRTC setup) stay on the WebSocket.
 const OVER_RTC = new Set(['rel', 'btn', 'click', 'scroll', 'key', 'text', 'media', 'ping']);
 // A view-only guest sends only what keeps the stream going (the Mac enforces the same).
-const VIEW_ONLY_SENDS = new Set(['start', 'kf', 'resend', 'ping', 'spong', 'bye', 'vstats', 'dlog', 'rtc-offer', 'rtc-off']);
+const VIEW_ONLY_SENDS = new Set(['start', 'kf', 'resend', 'ping', 'spong', 'bye', 'vstats', 'dlog', 'rtc-offer', 'rtc-off', 'fack']);
 function send(obj) {
   if ((caps.viewOnly || watching) && !VIEW_ONLY_SENDS.has(obj.t)) return;
   if (watching && (obj.t === 'start' || obj.t.startsWith('rtc'))) return;   // the picture is someone else's stream
@@ -334,8 +334,13 @@ function resetDecoder() {
   waitKey = true;
 }
 
+// Video bytes received on the WebSocket, acknowledged after each frame: the Mac keeps only
+// about a round trip's worth unacknowledged, so this path never runs seconds behind.
+let wsVideoBytes = 0;
+
 function onBinary(buf) {
   const type = new Uint8Array(buf, 0, 1)[0];
+  if (type === 2) { wsVideoBytes += buf.byteLength; send({ t: 'fack', b: wsVideoBytes }); }
   if (type === 1) {                     // decoder config: [u16 len][json][avcC]
     const dv = new DataView(buf);
     const jlen = dv.getUint16(1);
