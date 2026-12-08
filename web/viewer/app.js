@@ -200,7 +200,7 @@ function sendStart() {
   const side = Math.min(p.maxSide, Math.round(Math.max(screen.width, screen.height) * devicePixelRatio));
   // rtcFirst: no WebSocket video while WebRTC connects. Over a relay (just after a
   // network switch) it would run seconds behind; the last frame waits instead.
-  send({ t: 'start', w: side, h: side, fps: extShown() ? settings.extHz : +settings.fps, maxbr: p.maxbr, localCursor: true, display: settings.display, rtcFirst: rtcWanted(), codec: hevc ? 'hevc' : 'h264', audio: settings.audio && rtcWanted(), ltr: ltrWanted(), layers: ltrWanted() && new URLSearchParams(location.search).has('layers') });
+  send({ t: 'start', w: side, h: side, fps: extShown() ? settings.extHz : +settings.fps, maxbr: p.maxbr, localCursor: true, display: settings.display, rtcFirst: rtcWanted(), codec: hevc ? 'hevc' : 'h264', audio: settings.audio && rtcWanted(), ltr: ltrWanted(), layers: ltrWanted() && new URLSearchParams(location.search).has('layers'), tiles: tilesWanted() });
 }
 
 // Another device has the Mac. Ask, instead of kicking it (which makes the two fight).
@@ -286,7 +286,7 @@ function stoppedOnMac(reason) {
 // Pointer positions take the channel that never resends (the next one supersedes it);
 // everything that must arrive, in order, takes the reliable one. Big or control
 // messages (start, clipboard, WebRTC setup) stay on the WebSocket.
-const OVER_RTC = new Set(['rel', 'btn', 'click', 'scroll', 'key', 'text', 'media', 'ping', 'lost', 'ltr']);
+const OVER_RTC = new Set(['rel', 'btn', 'click', 'scroll', 'key', 'text', 'media', 'ping', 'lost', 'ltr', 'tiles']);
 // A view-only guest sends only what keeps the stream going (the Mac enforces the same).
 const VIEW_ONLY_SENDS = new Set(['start', 'kf', 'resend', 'ping', 'spong', 'bye', 'vstats', 'dlog', 'rtc-offer', 'rtc-off', 'fack', 'lack', 'lost', 'ltr']);
 function send(obj) {
@@ -409,6 +409,7 @@ function paint() {
   if (stopped) { frame.close(); return; }   // decoded just as the session ended: don't say "Connected" again
   ctx2d.drawImage(frame, 0, 0, canvas.width, canvas.height);
   frame.close();
+  for (const t of tiles.values()) ctx2d.drawImage(t.bmp, t.x, t.y);   // still tiles stay on top (direct video)
   stats.frames++;
   hasFrame = true;
   if (document.body.dataset.state !== 'on' || document.body.classList.contains('stale')) { setState('on', 'Connected'); drawCursor(); }
@@ -441,6 +442,7 @@ async function startRTC(keepPicture = false) {
     inputDC = pc.createDataChannel('input');
     moveDC = pc.createDataChannel('move', { ordered: false, maxRetransmits: 0 });
     for (const dc of [inputDC, moveDC]) dc.onmessage = (e) => onEvent(JSON.parse(e.data));   // pongs, cursor reports
+    tilesStart(pc);
     try {
       const want = hevc ? /h265/i : /h264/i;
       const codecs = RTCRtpReceiver.getCapabilities('video').codecs.filter((c) => want.test(c.mimeType));
@@ -625,6 +627,7 @@ function ltrWanted() { return !!directCfg && !!directHow() && new URLSearchParam
 // readTag finds our SEI message among the NAL units before the first slice.
 function readTag(buf) {
   const b = new Uint8Array(buf);
+  let note = null;
   for (let i = 0; i + 4 < b.length;) {
     // next start code (3 or 4 bytes)
     if (!(b[i] === 0 && b[i + 1] === 0 && (b[i + 2] === 1 || (b[i + 2] === 0 && b[i + 3] === 1)))) { i++; continue; }
@@ -636,14 +639,19 @@ function readTag(buf) {
       i = at; continue;
     }
     const rbsp = [];
-    for (let j = at + (hevc ? 2 : 1), z = 0; j < b.length && rbsp.length < 28; j++) {
+    for (let j = at + (hevc ? 2 : 1), z = 0; j < b.length && (rbsp.length < 2 || rbsp.length < rbsp[1] + 2); j++) {
       if (z >= 2 && b[j] === 3) { z = 0; continue; }
       rbsp.push(b[j]);
       z = b[j] === 0 ? z + 1 : 0;
     }
-    if (rbsp[0] === 5 && rbsp[1] === 25 && String.fromCharCode(...rbsp.slice(2, 18)) === TAG_UUID) {
-      const u32 = (k) => ((rbsp[k] << 24) | (rbsp[k + 1] << 16) | (rbsp[k + 2] << 8) | rbsp[k + 3]) >>> 0;
-      return { n: u32(18), r: u32(22), flags: rbsp[26] };
+    const u32 = (k) => ((rbsp[k] << 24) | (rbsp[k + 1] << 16) | (rbsp[k + 2] << 8) | rbsp[k + 3]) >>> 0;
+    const uuid = rbsp[0] === 5 && rbsp.length >= 18 ? String.fromCharCode(...rbsp.slice(2, 18)) : '';
+    if (uuid === TAG_UUID && rbsp[1] === 25) {
+      return { n: u32(18), r: u32(22), flags: rbsp[26], tiles: note };
+    }
+    if (uuid === TILES_UUID && rbsp[1] >= 22) {   // still tiles: the cells this frame changed (comes first)
+      const cols = rbsp[22], rows = rbsp[23];
+      if (rbsp[1] === 16 + 6 + ((cols * rows + 7) >> 3)) note = { seq: u32(18), cols, rows, bits: rbsp.slice(24, rbsp[1] + 2) };
     }
     i = at;
   }
@@ -667,6 +675,7 @@ function directFeed(f) {
   if (!directCfg) return;
   f.tag = readTag(f.data);
   if (!f.tag) return directDecode(f);   // an older Mac: no tags, no loss handling
+  tilesSeen(f.tag);   // before anything is decoded or dropped: every frame's changes count
   if (f.key) tagReset();
   if (tagLost) {
     if (!(f.tag.flags & TAG_REFRESH)) return askRepair();   // nothing decodable until the repair arrives
@@ -697,6 +706,94 @@ function askRepair() {
   if (now - tagLostAsked < 300) return;   // the repair is on its way (or this ask was lost: ask again)
   tagLostAsked = now;
   send({ t: 'lost' });
+}
+
+// ---- still tiles (opt-in for now, ?tiles=1, direct video only) ----
+// Once part of the Mac's screen has stopped changing, the Mac sends it again as a lossless
+// PNG of its pixels (tiles.go), drawn over the video: text exactly as on the Mac, in full
+// colour, whatever the codec made of it. The frame is a grid of cells, and every frame says
+// which cells changed since the one before. A tile goes the moment a frame with a newer
+// change to its cell arrives, before that frame is shown, so a tile can never sit over
+// content that has moved on. A frame we never saw could have changed anything: then all
+// tiles go, and the Mac sends them again.
+const TILES_UUID = 'tailreach-tiles1';
+let tilesDC = null;
+const tiles = new Map();   // cell → { seq, x, y, bmp }
+let tileChanged = [];      // cell → capture number of its latest change we know of
+let tileFloor = 0;         // tiles from captures before this may be stale (after a lost frame)
+let tileGrid = '';         // cols x rows of the notes
+let tileLastN = null;      // frame number of the last tagged frame seen
+let tileLostAt = false;    // a frame went missing: the next note sets the floor
+let tileResetAsked = -Infinity;
+function tilesWanted() { return !!directCfg && !!directHow() && new URLSearchParams(location.search).has('tiles'); }
+
+function tilesClear() {
+  for (const t of tiles.values()) t.bmp.close();
+  tiles.clear();
+}
+
+// A new connection: frame numbers start again, and tiles come on a new channel.
+function tilesStart(pc) {
+  tilesClear();
+  tileChanged = []; tileFloor = 0; tileGrid = ''; tileLastN = null; tileLostAt = false;
+  tilesDC = null;
+  if (!tilesWanted()) return;
+  tilesDC = pc.createDataChannel('tiles');   // reliable, ordered; the Mac paces what it sends
+  tilesDC.binaryType = 'arraybuffer';
+  tilesDC.onmessage = (e) => onTile(e.data);
+}
+
+function tilesStop() {
+  if (!tilesDC) return;
+  send({ t: 'tiles', on: false });
+  try { tilesDC.close(); } catch {}
+  tilesDC = null;
+  tilesClear();
+}
+
+// Every tagged frame, as it arrives: drop tiles its changes reach.
+function tilesSeen(tag) {
+  if (!tilesDC) return;
+  if (tileLastN !== null && tag.n > tileLastN + 1) tilesLost();   // frames in between not seen (yet)
+  if (tileLastN === null || tag.n > tileLastN) tileLastN = tag.n;
+  const t = tag.tiles;
+  if (!t) return;
+  const grid = `${t.cols}x${t.rows}`;
+  if (grid !== tileGrid) { tilesClear(); tileChanged = []; tileGrid = grid; }
+  if (tileLostAt) { tileLostAt = false; tileFloor = Math.max(tileFloor, t.seq); }
+  for (let i = 0; i < t.cols * t.rows; i++) {
+    if (!(t.bits[i >> 3] & (0x80 >> (i & 7)))) continue;
+    if (!(tileChanged[i] >= t.seq)) tileChanged[i] = t.seq;
+    const tile = tiles.get(i);
+    if (tile && tile.seq < t.seq) { tile.bmp.close(); tiles.delete(i); }
+  }
+}
+
+// A frame we may never see: what it changed is unknown, so no tile can be trusted.
+function tilesLost() {
+  tilesClear();
+  tileLostAt = true;
+  const now = performance.now();
+  if (now - tileResetAsked < 1000) return;
+  tileResetAsked = now;
+  send({ t: 'tiles', reset: true });   // send them all again
+}
+
+// A tile from the Mac: [u32 capture number][u16 cell][u16 x, y, w, h][u16 frame w, h][PNG]
+async function onTile(buf) {
+  if (!(buf instanceof ArrayBuffer) || buf.byteLength < 18) return;
+  const d = new DataView(buf);
+  const seq = d.getUint32(0), cell = d.getUint16(4), x = d.getUint16(6), y = d.getUint16(8);
+  const fw = d.getUint16(14), fh = d.getUint16(16);
+  const fresh = () => !!tilesDC && fw === canvas.width && fh === canvas.height
+    && seq >= tileFloor && !tileLostAt && seq >= (tileChanged[cell] ?? 0);
+  if (!fresh()) return;
+  let bmp;
+  try { bmp = await createImageBitmap(new Blob([new Uint8Array(buf, 18)], { type: 'image/png' })); } catch { return; }
+  if (!fresh()) { bmp.close(); return; }   // its cell changed while it was being decoded
+  tiles.get(cell)?.bmp.close();
+  tiles.set(cell, { seq, x, y, bmp });
+  if (hasFrame && directOn) ctx2d.drawImage(bmp, x, y);   // a still screen sends no frames: draw it now
 }
 
 function tagFeed(f) {
@@ -743,6 +840,7 @@ function directFrame(frame) {
   if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
     canvas.width = frame.displayWidth;
     canvas.height = frame.displayHeight;
+    tilesClear();   // tiles of the old size
     layout();
   }
   if (!directOn) {
@@ -783,6 +881,7 @@ function directGiveUp(why) {
   markDirect();
   setDirectNative(true);
   send({ t: 'ltr', on: false });   // the <video> recovers by itself again: keyframe requests count
+  tilesStop();   // nothing to draw them on
 }
 
 function markDirect() {
