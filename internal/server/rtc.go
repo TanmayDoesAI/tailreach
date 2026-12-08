@@ -386,6 +386,7 @@ func (s *rtcSession) keyframeDue() bool {
 // sendLoop sends the frames writeFrame queues, paced (see paceFactor). Frames are never
 // dropped here: each one is a reference for the next.
 func (s *rtcSession) sendLoop() {
+	noPace := debugOff("pace")
 	var tokens float64 = paceBurst // bytes that may go now
 	last := time.Now()
 	for {
@@ -397,7 +398,7 @@ func (s *rtcSession) sendLoop() {
 		}
 		for _, p := range f.pkts {
 			n := float64(len(p.Payload) + 12)
-			for !f.unpaced {
+			for !f.unpaced && !noPace {
 				now := time.Now()
 				rate := s.paceBps() / 8 // bytes/s
 				tokens = min(paceBurst, tokens+now.Sub(last).Seconds()*rate)

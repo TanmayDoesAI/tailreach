@@ -375,6 +375,9 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 					// First connection, or a new path: start where this path last ran clean.
 					key = k
 					start := min(maxBitrate.Load(), startRateFor(key))
+					if debugOff("startrate") {
+						start = rtcStartRate
+					}
 					ctl = ratectl.New(rtcMinBitrate, maxBitrate.Load(), start)
 					dlog("rate control starts at %d kbps", start/1000)
 					bitrate.Store(start)
@@ -401,7 +404,9 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 			// Frames made now would only wait behind it and arrive late; skipped before the
 			// encoder they cost nothing (see hold in main.swift). Renewed every tick, it
 			// lapses by itself if this loop stops.
-			if ctl.Severe || (holding && q > holdRelease) {
+			if debugOff("hold") {
+				// comparing runs without holds (debug builds only)
+			} else if ctl.Severe || (holding && q > holdRelease) {
 				holding = true
 				toHelper(map[string]any{"t": "hold", "ms": 600})
 			} else if holding {
