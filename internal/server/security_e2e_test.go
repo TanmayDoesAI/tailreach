@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -116,24 +117,43 @@ func TestTrustBoundToNode(t *testing.T) {
 	}
 }
 
-// Five wrong passwords lock it for everyone, and the right one doesn't get in meanwhile.
+// Five wrong passwords lock that device, and the right one doesn't get it in meanwhile;
+// the owner's other devices still can. Many devices guessing together lock everyone.
 func TestPasswordLockout(t *testing.T) {
 	s := newSecurity(t.TempDir())
 	s.cfg.PasswordEnabled = true
 	s.cfg.Salt = []byte("0123456789abcdef")
 	s.cfg.Hash = hashPassword("right one", s.cfg.Salt)
-	if s.checkPassword("right one") != nil {
+	if s.checkPassword("right one", "laptop") != nil {
 		t.Fatal("right password refused")
 	}
 	for i := 1; i < maxPwFailures; i++ {
-		if err := s.checkPassword("wrong"); err == nil || err == errLocked {
+		if err := s.checkPassword("wrong", "guest-phone"); err == nil || err == errLocked {
 			t.Fatalf("attempt %d: %v", i, err)
 		}
 	}
-	if err := s.checkPassword("wrong"); err != errLocked {
+	if err := s.checkPassword("wrong", "guest-phone"); err != errLocked {
 		t.Fatalf("attempt %d not locked: %v", maxPwFailures, err)
 	}
-	if err := s.checkPassword("right one"); err != errLocked {
+	if err := s.checkPassword("right one", "guest-phone"); err != errLocked {
 		t.Fatalf("right password let in while locked: %v", err)
+	}
+	if err := s.checkPassword("right one", "laptop"); err != nil {
+		t.Fatalf("another device locked out by one device's guesses: %v", err)
+	}
+	// 4 wrong from each of several devices: none locked alone, but 20 in all lock everyone.
+	var err error
+	for d := 0; err != errLocked && d < 10; d++ {
+		for i := 0; i < maxPwFailures-1; i++ {
+			if err = s.checkPassword("wrong", fmt.Sprintf("node-%d", d)); err == errLocked {
+				break
+			}
+		}
+	}
+	if err != errLocked {
+		t.Fatal("many devices guessing never locked")
+	}
+	if s.checkPassword("right one", "laptop") != errLocked {
+		t.Fatal("everyone should be locked after guesses from many devices")
 	}
 }

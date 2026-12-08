@@ -31,8 +31,9 @@ import (
 const (
 	trustCookie   = "md_trust"
 	trustTTL      = 30 * 24 * time.Hour
-	maxPwFailures = 5
-	pwLockout     = 15 * time.Minute
+	maxPwFailures = 5                // wrong passwords from one device before it is locked out
+	pwLockout     = 15 * time.Minute //  ...for this long
+	maxPwAll      = 20               // from all devices together in pwLockout: everyone is
 )
 
 type trustEntry struct {
@@ -63,8 +64,13 @@ type security struct {
 	dir       string
 	cfg       secConfig
 	trust     []trustEntry
-	failures  int
-	lockedTil time.Time
+	// Wrong passwords are counted per device (Tailscale node), so one device (a guest's,
+	// a lost phone) can't lock the owner out of an always-on Mac; many devices guessing
+	// together still lock everyone (maxPwAll).
+	failures  map[string]int
+	lockedTil map[string]time.Time
+	allFails  []time.Time
+	allTil    time.Time
 }
 
 func newSecurity(dir string) *security {
@@ -117,20 +123,42 @@ func (s *security) trusted(r *http.Request, node string) bool {
 
 var errLocked = errors.New("too many wrong attempts, try again later")
 
-func (s *security) checkPassword(pw string) error {
+// checkPassword checks the device password typed on node (its Tailscale node; "" if unknown).
+func (s *security) checkPassword(pw, node string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if time.Now().Before(s.lockedTil) {
+	now := time.Now()
+	if s.failures == nil {
+		s.failures, s.lockedTil = map[string]int{}, map[string]time.Time{}
+	}
+	if now.Before(s.allTil) || now.Before(s.lockedTil[node]) {
 		return errLocked
 	}
 	if subtle.ConstantTimeCompare(hashPassword(pw, s.cfg.Salt), s.cfg.Hash) == 1 {
-		s.failures = 0
+		delete(s.failures, node)
 		return nil
 	}
-	s.failures++
-	if s.failures >= maxPwFailures {
-		s.failures = 0
-		s.lockedTil = time.Now().Add(pwLockout)
+	kept := s.allFails[:0]
+	for _, t := range s.allFails {
+		if now.Sub(t) < pwLockout {
+			kept = append(kept, t)
+		}
+	}
+	s.allFails = append(kept, now)
+	if len(s.allFails) >= maxPwAll {
+		s.allFails = nil
+		s.allTil = now.Add(pwLockout)
+		return errLocked
+	}
+	s.failures[node]++
+	if s.failures[node] >= maxPwFailures {
+		delete(s.failures, node)
+		s.lockedTil[node] = now.Add(pwLockout)
+		for n, t := range s.lockedTil { // ended locks: keep the map small
+			if now.After(t) {
+				delete(s.lockedTil, n)
+			}
+		}
 		return errLocked
 	}
 	return errors.New("wrong password")
@@ -195,10 +223,10 @@ func (a *app) passwordLogin(w http.ResponseWriter, r *http.Request) {
 	var body struct{ Password string }
 	json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body)
 	who := a.viewerName(r)
-	if err := a.sec.checkPassword(body.Password); err != nil {
+	if err := a.sec.checkPassword(body.Password, a.viewerNode(r)); err != nil {
 		a.audit("password-failed", who, err.Error())
 		if err == errLocked {
-			notify("Password locked for 15 minutes", "too many wrong attempts from "+who)
+			notify("Password locked for 15 minutes", "too many wrong attempts from "+who+" (or from several devices)")
 		}
 		http.Error(w, err.Error(), http.StatusForbidden)
 		return

@@ -123,7 +123,7 @@ func TestLANGuard(t *testing.T) {
 	if w := do(lanReq("POST", "/lan/password", "192.168.1.30", `{"password":"right password"}`)); w.Code != 429 {
 		t.Errorf("locked address got in: %d", w.Code)
 	}
-	if a.sec.checkPassword("right password") != nil {
+	if a.sec.checkPassword("right password", "tailnet-node") != nil {
 		t.Error("Wi-Fi failures locked the tailnet sign-in")
 	}
 	w := do(lanReq("POST", "/lan/password", "192.168.1.31", `{"password":"right password"}`))

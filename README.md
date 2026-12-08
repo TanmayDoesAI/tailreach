@@ -192,7 +192,7 @@ Every request has to pass all of these layers:
    - The one exception is a guest you invited from the Mac ([Letting someone else in](#letting-someone-else-in)): only their login, only until the invite ends, only this Mac, and only after entering a one-time code (5 wrong codes lock it for 10 minutes).
 3. **Device password (set on the Mac).** Each phone, tablet or computer enters it once, then is trusted for 30 days.
    - Trust is tied to that device's Tailscale identity, so a copied cookie doesn't work anywhere else.
-   - Five wrong tries lock it for 15 minutes and notify the Mac.
+   - Five wrong tries lock that device out for 15 minutes and notify the Mac; your other devices can still sign in. 20 wrong tries from all devices together lock everyone out for 15 minutes.
    - Set or reset it in the settings window (`./tailreach settings`) or from a terminal (`./tailreach password`; add `--off` to turn it off).
    - **More than one computer:** the password is the hub's, one for all of them. Signing in on the hub opens every Mac behind it, and those Macs have no password of their own (`tailreach password` there says so).
 4. **Sign-in.** Use the device password, or a passkey (Face ID, Touch ID, Windows Hello) as a shortcut.
