@@ -216,7 +216,7 @@ func (a *app) viewer() http.Handler {
 			return
 		case "/caps":
 			if a.fastAvailable() {
-				go warmHelper() // the viewer is about to connect: get capture ready
+				go warmHelper("") // the viewer is about to connect: get capture ready
 			}
 			if g := guestOf(r); g != nil { // no macOS account name for guests: they can't unlock the Mac
 				writeJSON(w, map[string]any{"name": a.opt.name, "fast": a.fastAvailable(), "vnc": false, "guest": true, "viewOnly": g.ViewOnly, "expires": g.Expires})

@@ -55,11 +55,11 @@ func TestExtSizeFor(t *testing.T) {
 }
 
 func TestExtSpecFor(t *testing.T) {
-	s := extSpecFor(1920, 1080, 60, false)
+	s := extSpecFor(extName, 1920, 1080, 60, false)
 	if s.HiDPI || s.ProductID != 0 || s.SizeMM != (vd.Size{}) || s.Name != extName {
 		t.Errorf("1x spec changed: %+v", s)
 	}
-	r := extSpecFor(2360, 1640, 60, true)
+	r := extSpecFor(extName, 2360, 1640, 60, true)
 	if !r.HiDPI || r.Width != 2360 || r.Height != 1640 || r.Name != extName {
 		t.Errorf("Retina spec: %+v", r)
 	}
@@ -73,5 +73,59 @@ func TestExtSpecFor(t *testing.T) {
 		if sp.Width < vd.MinDimension || sp.Width > vd.MaxDimension || sp.Height < vd.MinDimension || sp.Height > vd.MaxDimension {
 			t.Errorf("outside virtualdisplay's limits: %+v", sp)
 		}
+	}
+}
+
+func TestExtSameSize(t *testing.T) {
+	open := extSize{2360, 1640, false}
+	for _, c := range []struct {
+		ask  extSize
+		same bool
+	}{
+		{open, true},
+		{extSize{2360, 1500, false}, true},  // the browser measured a toolbar this time
+		{extSize{1640, 2360, false}, false}, // turned on its side: a new display
+		{extSize{2360, 1640, true}, false},  // Retina is a different display
+		{extSize{1920, 1080, false}, false},
+	} {
+		if extSameSize(open, c.ask) != c.same {
+			t.Errorf("%+v: want same=%v", c.ask, c.same)
+		}
+	}
+}
+
+func TestExtSlots(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ext.mu.Lock()
+	defer ext.mu.Unlock()
+	saved := ext.open
+	defer func() { ext.open = saved }()
+	ext.open = map[int]*extDisplay{}
+
+	if extSlotName(1) != extName || extSlotName(2) != extName+" 2" {
+		t.Fatalf("names %q %q", extSlotName(1), extSlotName(2))
+	}
+	if s := extSlotFor("ipad"); s != 1 {
+		t.Fatalf("first device: slot %d", s)
+	}
+	ext.open[1] = &extDisplay{owner: "ipad", slot: 1}
+	if s := extSlotFor("laptop"); s != 2 {
+		t.Fatalf("second device: slot %d", s)
+	}
+	ext.open[2] = &extDisplay{owner: "laptop", slot: 2}
+	if s := extSlotFor("phone"); s != 0 {
+		t.Fatalf("third device got slot %d with %d open", s, extMax)
+	}
+	// Both close; each device comes back to its own slot, whichever comes first.
+	ext.open = map[int]*extDisplay{}
+	if s := extSlotFor("laptop"); s != 2 {
+		t.Fatalf("laptop came back to slot %d", s)
+	}
+	ext.open[2] = &extDisplay{owner: "laptop", slot: 2}
+	if s := extSlotFor("ipad"); s != 1 {
+		t.Fatalf("ipad came back to slot %d", s)
+	}
+	if extOf("laptop") != ext.open[2] || extOf("ipad") != nil {
+		t.Fatal("extOf")
 	}
 }

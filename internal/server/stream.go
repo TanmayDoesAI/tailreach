@@ -119,6 +119,14 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 	if g := guestOf(r); g != nil {
 		guest, viewOnly = g.Login, g.ViewOnly
 	}
+	// Second screen (?lane=ext): this device shows only its own extended display, alongside
+	// whoever has the Mac, with its own capture helper. Owner devices only. Its input
+	// reaches the Mac only while its own display is what it captures (secondReady).
+	second := r.URL.Query().Get("lane") == "ext" && guest == ""
+	lane := ""
+	if second {
+		lane = "ext:" + viewer
+	}
 	if r.URL.Query().Get("watch") == "1" { // alongside whoever has the Mac, view only (watch.go)
 		a.watchStream(ws, r, viewer, guest)
 		return
@@ -127,7 +135,7 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	var kicked atomic.Bool               // another viewer took over: this stream may no longer touch the helper
 	var detachNow atomic.Pointer[func()] // set once attached to the helper
-	by, release := claimStream(viewer, guest != "", r.URL.Query().Get("take") == "1", func(by string) {
+	by, release := claimStream(lane, viewer, guest != "", r.URL.Query().Get("take") == "1", func(by string) {
 		kicked.Store(true)
 		if d := detachNow.Load(); d != nil {
 			(*d)()
@@ -135,15 +143,17 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 		go func() { ws.Close(closeTakenOver, by); cancel() }()
 	})
 	if by != "" {
-		b, _ := json.Marshal(map[string]any{"t": "busy", "by": by, "extended": extendedOpen()})
+		_, mine := extendedFor(viewer)
+		b, _ := json.Marshal(map[string]any{"t": "busy", "by": by, "extended": extendedOpen(),
+			"second": guest == "" && (mine || extSlotsFree())}) // it could be a second screen instead
 		ws.Write(r.Context(), websocket.MessageText, b)
 		ws.Close(closeBusy, by)
 		return
 	}
 	defer release()
 	defer trackSession("stream", viewer, guest, cancel, false)()
-	extViewerJoined()
-	defer extViewerLeft()
+	extViewerJoined(viewer)
+	defer extViewerLeft(viewer)
 	vncViewerJoined()
 	defer vncViewerLeft()
 	go func() {
@@ -176,7 +186,7 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 		ws.Write(ctx, websocket.MessageText, []byte(`{"t":"debug"}`))
 	}
 
-	h, err := warmHelper()
+	h, err := warmHelper(lane)
 	if err != nil {
 		dlog("capture helper failed to start: %v", err)
 		ws.Close(websocket.StatusInternalError, "capture helper failed to start")
@@ -196,19 +206,20 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var (
-		bitrate    atomic.Int64
-		maxBitrate atomic.Int64
-		congested  atomic.Bool
-		drops      atomic.Int64
-		sentBytes  atomic.Int64
-		holdWS     atomic.Bool  // the viewer is connecting WebRTC: no video on the WebSocket meanwhile
-		hevc       atomic.Bool  // the viewer asked for HEVC (it checked it can decode it)
-		sound      atomic.Bool  // the viewer turned sound on (WebRTC only)
-		ltrWanted  atomic.Bool  // the viewer asked for LTR loss recovery (direct video)
-		tilesOn    atomic.Bool  // the viewer asked for lossless still tiles (tiles.go)
-		wsSent     atomic.Int64 // video bytes written to the WebSocket
-		wsAcked    atomic.Int64 // ...and acknowledged by the viewer (fack); -1 = it doesn't ack
-		scalePct   atomic.Int64 // capture size, % of what the viewer asked for (see ratectl/scale.go)
+		bitrate     atomic.Int64
+		maxBitrate  atomic.Int64
+		congested   atomic.Bool
+		drops       atomic.Int64
+		sentBytes   atomic.Int64
+		holdWS      atomic.Bool  // the viewer is connecting WebRTC: no video on the WebSocket meanwhile
+		hevc        atomic.Bool  // the viewer asked for HEVC (it checked it can decode it)
+		sound       atomic.Bool  // the viewer turned sound on (WebRTC only)
+		ltrWanted   atomic.Bool  // the viewer asked for LTR loss recovery (direct video)
+		tilesOn     atomic.Bool  // the viewer asked for lossless still tiles (tiles.go)
+		secondReady atomic.Bool  // a second screen: its own display is the one captured
+		wsSent      atomic.Int64 // video bytes written to the WebSocket
+		wsAcked     atomic.Int64 // ...and acknowledged by the viewer (fack); -1 = it doesn't ack
+		scalePct    atomic.Int64 // capture size, % of what the viewer asked for (see ratectl/scale.go)
 	)
 	scalePct.Store(100)
 	wsAcked.Store(-1)
@@ -275,12 +286,21 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 					return // 60 times a second: newest wins, never queued behind anything
 				}
 			}
+			if ev.T == "stop-request" && second { // its own panel's Stop: this second screen only
+				log.Printf("■ second screen of %s stopped from the Mac", viewer)
+				a.audit("stopped-on-mac", viewer, "second screen")
+				h.kill()
+				go closeExtended(viewer)
+				ws.Close(closeStoppedOnMac, "stopped on the Mac")
+				cancel()
+				return
+			}
 			if ev.T == "stop-request" {
 				log.Printf("■ stopped from the Mac")
 				a.audit("stopped-on-mac", viewer, "")
 				blockStreams(stopHold) // the viewer must not simply reconnect
 				h.kill()               // Stop pressed on the Mac's panel
-				go closeExtended()     // and the extended display goes with it
+				go closeAllExtended()  // and the extended displays go with it
 				releaseVNC()           // and a Mac unlocked from the phone locks again
 				ws.Close(closeStoppedOnMac, "stopped on the Mac")
 				cancel()
@@ -558,6 +578,9 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 		if !mayForward(t, viewOnly) {
 			return // view-only guest: no input, clipboard, files or displays
 		}
+		if second && !secondReady.Load() && !viewOnlyCmds[t] && t != "extend" && t != "unextend" && t != "displays" {
+			return // a second screen whose display isn't shown (yet): its input would land elsewhere
+		}
 		switch {
 		case t == "spong": // reply to the rate controller's path probe (rtc.go probeLoop)
 			if s := rtc.Load(); s != nil {
@@ -620,9 +643,13 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 			size := extSizeFor(num("w"), num("h"), num("cw"), num("ch"), num("dpr"))
 			hz := num("hz")
 			go func() {
-				id, retina, err := extendDisplay(size, hz)
+				if second {
+					secondReady.Store(false) // its display may be replaced: no input until it's shown again
+				}
+				id, retina, err := extendDisplay(viewer, size, hz)
 				// The size the desktop measures (points), for the panel.
-				ev := map[string]any{"t": "extended", "id": id, "retina": retina, "w": size.w, "h": size.h}
+				ev := map[string]any{"t": "extended", "id": id, "retina": retina, "w": size.w, "h": size.h,
+					"name": extNameFor(viewer)} // which display is this device's
 				if retina {
 					ev["w"], ev["h"] = size.w/2, size.h/2
 				}
@@ -636,7 +663,13 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 		case t == "unextend":
 			go func() {
 				ev := map[string]any{"t": "extended", "id": 0}
-				if err := closeExtended(); err != nil {
+				closeFn := func() error { return closeExtended(viewer) }
+				if !second { // the Mac's own lane: every display not in use as a second screen
+					closeFn = func() error { return closeExtendedExcept(secondScreens()...) }
+				} else {
+					secondReady.Store(false)
+				}
+				if err := closeFn(); err != nil {
 					ev["note"] = err.Error()
 				}
 				b, _ := json.Marshal(ev)
@@ -753,8 +786,23 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 			if mb, ok := c["maxbr"].(float64); ok && mb >= minBitrate {
 				maxBitrate.Store(min(int64(mb), 50_000_000))
 			}
-			if id, hz, ok := extendedInfo(); ok {
-				if d, _ := c["display"].(float64); uint32(d) == id {
+			if second {
+				// Only ever its own display, never a fallback to another one.
+				id, ok := extendedFor(viewer)
+				if d, _ := c["display"].(float64); !ok || uint32(d) != id {
+					secondReady.Store(false)
+					dlog("second screen: start for display %v refused (its own: %d)", c["display"], id)
+					continue
+				}
+				c["only"] = true
+				delete(c, "audio")
+				sound.Store(false)
+				secondReady.Store(true)
+			} else {
+				delete(c, "only")
+			}
+			if d, _ := c["display"].(float64); d > 0 {
+				if hz, ok := extendedByID(uint32(d)); ok {
 					c["fps"] = hz // the display's own rate, whatever the viewer asked
 					maxBitrate.Store(min(maxBitrate.Load(), extMaxBitrate(hz)))
 				}
@@ -762,6 +810,12 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 			c["br"] = min(bitrate.Load(), maxBitrate.Load())
 			c["scale"] = float64(scalePct.Load()) / 100 // a restart keeps the current scale
 			c["viewer"] = viewer
+			if second {
+				c["viewer"] = viewer + " · second screen"
+				c["second"] = true // its panel sits below the other one
+			} else {
+				delete(c, "second")
+			}
 			delete(c, "guest") // only ever set here, never by the viewer
 			delete(c, "nomodes")
 			if debugOff("modes") {
@@ -778,6 +832,19 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 			forward(c, replyWS)
 		}
 	}
+}
+
+// secondScreens are the devices using the Mac as a second screen right now.
+func secondScreens() []string {
+	streamReg.Lock()
+	defer streamReg.Unlock()
+	var out []string
+	for _, s := range streamReg.m {
+		if strings.HasPrefix(s.lane, "ext:") {
+			out = append(out, s.viewer)
+		}
+	}
+	return out
 }
 
 // viewerName is the tailnet device on the other end (as forwarded by the hub, if any).
@@ -838,7 +905,7 @@ func blockedReason() string {
 // Each stream sees streamsBlocked and closes with closeStoppedOnMac, so it doesn't reconnect.
 func endStreams() {
 	stopAllSessions() // also locks a Mac unlocked from the phone again
-	go closeExtended()
+	go closeAllExtended()
 }
 
 // watchAuth re-checks the viewer's sign-in while a stream is open: a session that
@@ -902,6 +969,7 @@ var streamReg struct {
 }
 
 type regStream struct {
+	lane   string // "" for the Mac's own screens, "ext:<device>" for a second screen
 	viewer string
 	guest  bool
 	kick   func(by string)
@@ -911,23 +979,28 @@ type regStream struct {
 // isn't a takeover), in which case it returns that device's name. A guest can never take
 // the Mac from the owner. Checking, kicking the old streams and registering happen under
 // one lock, so two devices connecting at once can't both end up registered.
-func claimStream(viewer string, guest, take bool, kick func(string)) (busyBy string, release func()) {
+//
+// Lanes are separate: a device's second screen (lane "ext:<device>") is only ever its own,
+// and never stands in the way of whoever has the Mac's own screens (lane "").
+func claimStream(lane, viewer string, guest, take bool, kick func(string)) (busyBy string, release func()) {
 	streamReg.Lock()
 	defer streamReg.Unlock()
 	for _, s := range streamReg.m {
-		if s.viewer != viewer && (!take || guest && !s.guest) {
+		if s.lane == lane && s.viewer != viewer && (!take || guest && !s.guest) {
 			return s.viewer, nil
 		}
 	}
 	for _, s := range streamReg.m {
-		s.kick(viewer) // only flags, detaches and closes in the background: never takes this lock
+		if s.lane == lane {
+			s.kick(viewer) // only flags, detaches and closes in the background: never takes this lock
+		}
 	}
 	if streamReg.m == nil {
 		streamReg.m = map[int]regStream{}
 	}
 	streamReg.next++
 	id := streamReg.next
-	streamReg.m[id] = regStream{viewer, guest, kick}
+	streamReg.m[id] = regStream{lane, viewer, guest, kick}
 	return "", func() {
 		streamReg.Lock()
 		delete(streamReg.m, id)

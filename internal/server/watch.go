@@ -34,12 +34,15 @@ var watching struct {
 	names map[int]string
 }
 
-// controllerName is the device that has the Mac right now, or "".
+// controllerName is the device that has the Mac right now, or "". A device using it as
+// a second screen doesn't: watchers see the Mac's own lane only.
 func controllerName() string {
 	streamReg.Lock()
 	defer streamReg.Unlock()
 	for _, s := range streamReg.m {
-		return s.viewer
+		if s.lane == "" {
+			return s.viewer
+		}
 	}
 	return ""
 }
@@ -100,7 +103,7 @@ func (a *app) watchStream(ws *websocket.Conn, r *http.Request, viewer, guest str
 	}()
 	go a.watchAuth(ctx, r, cancel)
 
-	h, err := warmHelper()
+	h, err := warmHelper("")
 	if err != nil {
 		ws.Close(websocket.StatusInternalError, "capture helper failed to start")
 		return

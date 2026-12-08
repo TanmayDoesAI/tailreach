@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"sync"
 
@@ -21,7 +22,13 @@ type placement struct {
 	Offset float64 `json:"offset"` // along that edge, from the main display's top or left, in points
 }
 
-const placeFile = "vdisplay.place.json"
+// placeFileFor is where slot's display was left: each device's display has its own.
+func placeFileFor(slot int) string {
+	if slot <= 1 {
+		return "vdisplay.place.json"
+	}
+	return fmt.Sprintf("vdisplay.place.%d.json", slot)
+}
 
 var cgPlace struct {
 	once     sync.Once
@@ -78,24 +85,24 @@ func placeOf(id uint32) (p placement, self, main vd.DisplayInfo, ok bool) {
 }
 
 // rememberPlace saves where the extended display is now, for next time.
-func rememberPlace(id uint32) {
+func rememberPlace(id uint32, slot int) {
 	p, _, _, ok := placeOf(id)
 	if !ok {
 		return
 	}
-	if old, err := os.ReadFile(vdFile(placeFile)); err == nil {
+	if old, err := os.ReadFile(vdFile(placeFileFor(slot))); err == nil {
 		var was placement
 		if json.Unmarshal(old, &was) == nil && was == p {
 			return
 		}
 	}
 	b, _ := json.Marshal(p)
-	os.WriteFile(vdFile(placeFile), b, 0o600)
+	os.WriteFile(vdFile(placeFileFor(slot)), b, 0o600)
 }
 
 // restorePlace moves a newly opened extended display to the saved side, if it isn't there.
-func restorePlace(id uint32) {
-	b, err := os.ReadFile(vdFile(placeFile))
+func restorePlace(id uint32, slot int) {
+	b, err := os.ReadFile(vdFile(placeFileFor(slot)))
 	if err != nil {
 		return
 	}

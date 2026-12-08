@@ -45,16 +45,19 @@ type captureHelper struct {
 	killT    *time.Timer
 }
 
+// One helper per lane: "" for the Mac's own screens (one controller at a time), and one
+// for each device using the Mac as a second screen ("ext:" and its name), each with its own
+// capture, encoder and rate control, so a slow second screen never slows another.
 var helperState struct {
 	sync.Mutex
-	h *captureHelper
+	m map[string]*captureHelper
 }
 
-// warmHelper returns the running helper, starting one if needed.
-func warmHelper() (*captureHelper, error) {
+// warmHelper returns the lane's running helper, starting one if needed.
+func warmHelper(lane string) (*captureHelper, error) {
 	helperState.Lock()
 	defer helperState.Unlock()
-	if h := helperState.h; h != nil && !h.ended.Load() {
+	if h := helperState.m[lane]; h != nil && !h.ended.Load() {
 		select {
 		case <-h.dead:
 		default:
@@ -78,7 +81,10 @@ func warmHelper() (*captureHelper, error) {
 	h.mu.Lock()
 	h.scheduleIdle()
 	h.mu.Unlock()
-	helperState.h = h
+	if helperState.m == nil {
+		helperState.m = map[string]*captureHelper{}
+	}
+	helperState.m[lane] = h
 	return h, nil
 }
 
@@ -86,7 +92,7 @@ func warmHelper() (*captureHelper, error) {
 // input (for `tailreach doctor`). With ask, macOS also lists it in both Privacy panes and
 // may show its prompt. It never borrows the helper from a live stream: busy while viewed.
 func helperDiag(ask bool) (res map[string]any, busy bool, err error) {
-	h, err := warmHelper()
+	h, err := warmHelper("")
 	if err != nil {
 		return nil, false, err
 	}
@@ -214,13 +220,19 @@ func retireHelperOnExit() {
 		<-ch
 		stopMenuBar()
 		helperState.Lock()
-		h := helperState.h
+		var hs []*captureHelper
+		for _, h := range helperState.m {
+			hs = append(hs, h)
+		}
 		helperState.Unlock()
-		if h != nil {
+		for _, h := range hs {
 			h.kill()
+		}
+		deadline := time.After(2 * time.Second)
+		for _, h := range hs {
 			select {
 			case <-h.dead:
-			case <-time.After(2 * time.Second):
+			case <-deadline:
 			}
 		}
 		os.Exit(0)

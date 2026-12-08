@@ -3,5 +3,5 @@
 package server
 
 // Virtual displays are macOS only; elsewhere there is nothing to place.
-func rememberPlace(id uint32) {}
-func restorePlace(id uint32)  {}
+func rememberPlace(id uint32, slot int) {}
+func restorePlace(id uint32, slot int)  {}

@@ -37,7 +37,7 @@ func TestViewOnlyForward(t *testing.T) {
 
 // Commands only the server sends the helper: a viewer can never reach them.
 func TestServerOnlyCmds(t *testing.T) {
-	for _, cmd := range []string{"scale", "br", "stop"} {
+	for _, cmd := range []string{"scale", "br", "stop", "hold", "tilecredit", "tilereset", "ltrack", "ltrfix"} {
 		if allowedCmds[cmd] || viewOnlyCmds[cmd] {
 			t.Errorf("a viewer may send %q", cmd)
 		}
@@ -46,16 +46,40 @@ func TestServerOnlyCmds(t *testing.T) {
 
 func TestGuestCantTakeFromOwner(t *testing.T) {
 	kicked := ""
-	_, rel := claimStream("owner-phone", false, false, func(by string) { kicked = by })
+	_, rel := claimStream("", "owner-phone", false, false, func(by string) { kicked = by })
 	defer rel()
-	if by, _ := claimStream("guest a (laptop)", true, true, func(string) {}); by != "owner-phone" || kicked != "" {
+	if by, _ := claimStream("", "guest a (laptop)", true, true, func(string) {}); by != "owner-phone" || kicked != "" {
 		t.Fatalf("guest took over the owner: busy=%q kicked=%q", by, kicked)
 	}
-	by, rel2 := claimStream("owner-laptop", false, true, func(string) {})
+	by, rel2 := claimStream("", "owner-laptop", false, true, func(string) {})
 	if by != "" || kicked != "owner-laptop" {
 		t.Fatalf("owner takeover: busy=%q kicked=%q", by, kicked)
 	}
 	rel2()
+}
+
+// A second screen is its own lane: it neither waits for nor kicks whoever has the Mac,
+// and the same device reconnecting its second screen replaces only that.
+func TestSecondScreenLane(t *testing.T) {
+	kickedMain, kickedExt := "", ""
+	_, relMain := claimStream("", "owner-laptop", false, false, func(by string) { kickedMain = by })
+	defer relMain()
+	by, relExt := claimStream("ext:owner-ipad", "owner-ipad", false, false, func(by string) { kickedExt = by })
+	if by != "" || kickedMain != "" {
+		t.Fatalf("second screen blocked or kicked: busy=%q kicked=%q", by, kickedMain)
+	}
+	if got := secondScreens(); len(got) != 1 || got[0] != "owner-ipad" {
+		t.Fatalf("second screens %v", got)
+	}
+	by, rel2 := claimStream("ext:owner-ipad", "owner-ipad", false, false, func(string) {})
+	if by != "" || kickedExt != "owner-ipad" || kickedMain != "" {
+		t.Fatalf("reconnect: busy=%q kickedExt=%q kickedMain=%q", by, kickedExt, kickedMain)
+	}
+	rel2()
+	relExt()
+	if by, _ := claimStream("", "owner-ipad", false, false, func(string) {}); by != "owner-laptop" {
+		t.Fatalf("the Mac's own lane is still one at a time: busy=%q", by)
+	}
 }
 
 func TestOwnerGuestSessionsSeparate(t *testing.T) {
