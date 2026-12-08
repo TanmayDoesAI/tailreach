@@ -23,7 +23,9 @@ import (
 
 // Extended display: a virtual monitor the Mac treats like a real second screen, sized to
 // the viewing browser. It is only ever an EXTRA screen: the Mac's own display stays the
-// main one (nothing here moves the menu bar or the Dock, or the Mac's own displays). The
+// main one (nothing here moves the menu bar or the Dock, or the Mac's own displays).
+// (The one display that is ever main is the headless display, headless.go: only on a Mac
+// with no display at all, where macOS makes the only display the main one by itself.) The
 // one arrangement change is putting the extended display back where it was last left
 // (vdisplay_place_darwin.go). The
 // capture helper already lists every display and streams the one the viewer picks, so all
@@ -276,72 +278,16 @@ func extSlotFor(owner string) int {
 }
 
 func startChildLocked(owner string, slot int, size extSize, hz float64) (*extDisplay, error) {
-	exe, err := os.Executable()
-	if err != nil {
-		return nil, err
-	}
 	args := []string{"vdisplay", "-w", strconv.Itoa(int(size.w)), "-h", strconv.Itoa(int(size.h)), "-hz", "60", "-slot", strconv.Itoa(slot)}
 	if size.hidpi {
 		args = append(args, "-hidpi")
 	}
-	cmd := exec.Command(exe, args...)
-	cmd.Stderr = os.Stderr
-	stdin, err := cmd.StdinPipe()
+	c, err := spawnVDisplay(args)
 	if err != nil {
 		return nil, err
 	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, err
-	}
-	if err := cmd.Start(); err != nil {
-		return nil, err
-	}
-	done := make(chan struct{})
-	go func() { cmd.Wait(); close(done) }()
-
-	type reply struct {
-		ID     uint32 `json:"id"`
-		Retina bool   `json:"retina"`
-		Error  string `json:"error"`
-	}
-	first := make(chan reply, 1)
-	go func() {
-		var r reply
-		if line, err := bufio.NewReader(stdout).ReadBytes('\n'); err == nil {
-			json.Unmarshal(line, &r)
-		}
-		first <- r
-	}()
-	var r reply
-	select {
-	case r = <-first:
-	case <-time.After(15 * time.Second):
-		stdin.Close()
-		cmd.Process.Kill()
-		<-done
-		return nil, fmt.Errorf("the Mac didn't create the display in time")
-	}
-	if r.ID == 0 {
-		stdin.Close()
-		select {
-		case <-done:
-		case <-time.After(3 * time.Second):
-			cmd.Process.Kill()
-			<-done
-		}
-		if r.Error != "" {
-			return nil, fmt.Errorf("%s", r.Error)
-		}
-		// The child ended without a word: it crashed inside the macOS display API. Keep the
-		// feature off (the rest of tailreach is unaffected) until the file is deleted.
-		os.MkdirAll(DefaultStateDir(), 0o700)
-		os.WriteFile(vdFile("vdisplay.disabled"), []byte(time.Now().Format(time.RFC3339)+"\n"), 0o600)
-		log.Printf("extended display: the display process crashed; feature turned off")
-		return nil, vdDisabled()
-	}
-
-	d := &extDisplay{owner: owner, slot: slot, cmd: cmd, stdin: stdin, done: done,
+	r := c.reply
+	d := &extDisplay{owner: owner, slot: slot, cmd: c.cmd, stdin: c.stdin, done: c.done,
 		id: r.ID, size: size, retina: r.Retina, hz: hz, openedAt: time.Now()}
 	if ext.open == nil {
 		ext.open = map[int]*extDisplay{}
@@ -356,7 +302,7 @@ func startChildLocked(owner string, slot int, size extSize, hz float64) (*extDis
 		log.Printf("extended display %d (slot %d) opened: %dx%d, streamed at %.0f fps", r.ID, slot, size.w, size.h, hz)
 	}
 	go func() { // the display vanishing on its own (the child died): forget it
-		<-done
+		<-d.done
 		ext.mu.Lock()
 		defer ext.mu.Unlock()
 		if ext.open[slot] == d {
@@ -368,6 +314,94 @@ func startChildLocked(owner string, slot int, size extSize, hz float64) (*extDis
 		}
 	}()
 	return d, nil
+}
+
+// vdChild is a running `tailreach vdisplay` whose display is up.
+type vdChild struct {
+	cmd   *exec.Cmd
+	stdin io.WriteCloser
+	done  chan struct{} // closed when it has exited
+	reply vdReply
+}
+
+type vdReply struct {
+	ID     uint32 `json:"id"`
+	Retina bool   `json:"retina"`
+	Error  string `json:"error"`
+}
+
+// spawnVDisplay starts a display child with args and waits for its display to be up.
+// A child that dies without a word crashed in the private API: the feature is turned off.
+func spawnVDisplay(args []string) (vdChild, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return vdChild{}, err
+	}
+	cmd := exec.Command(exe, args...)
+	cmd.Stderr = os.Stderr
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return vdChild{}, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return vdChild{}, err
+	}
+	if err := cmd.Start(); err != nil {
+		return vdChild{}, err
+	}
+	done := make(chan struct{})
+	go func() { cmd.Wait(); close(done) }()
+
+	first := make(chan vdReply, 1)
+	go func() {
+		var r vdReply
+		if line, err := bufio.NewReader(stdout).ReadBytes('\n'); err == nil {
+			json.Unmarshal(line, &r)
+		}
+		first <- r
+	}()
+	var r vdReply
+	select {
+	case r = <-first:
+	case <-time.After(15 * time.Second):
+		stdin.Close()
+		cmd.Process.Kill()
+		<-done
+		return vdChild{}, fmt.Errorf("the Mac didn't create the display in time")
+	}
+	if r.ID == 0 {
+		stdin.Close()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			cmd.Process.Kill()
+			<-done
+		}
+		if r.Error != "" {
+			return vdChild{}, fmt.Errorf("%s", r.Error)
+		}
+		// The child ended without a word: it crashed inside the macOS display API. Keep the
+		// feature off (the rest of tailreach is unaffected) until the file is deleted.
+		os.MkdirAll(DefaultStateDir(), 0o700)
+		os.WriteFile(vdFile("vdisplay.disabled"), []byte(time.Now().Format(time.RFC3339)+"\n"), 0o600)
+		log.Printf("extended display: the display process crashed; feature turned off")
+		return vdChild{}, vdDisabled()
+	}
+	return vdChild{cmd, stdin, done, r}, nil
+}
+
+// stop ends the child, whose exit removes the display (killed if it doesn't leave in a
+// few seconds: that removes it as well), and waits for macOS to stop listing it.
+func (c vdChild) stop(id uint32) error {
+	c.stdin.Close()
+	select {
+	case <-c.done:
+	case <-time.After(3 * time.Second):
+		c.cmd.Process.Kill()
+		<-c.done
+	}
+	return vd.WaitGone(3*time.Second, id)
 }
 
 // closeExtended closes owner's display, if it has one.
@@ -411,14 +445,7 @@ func closeExtLocked(d *extDisplay) error {
 		d.idleT.Stop()
 		d.idleT = nil
 	}
-	d.stdin.Close()
-	select {
-	case <-d.done:
-	case <-time.After(3 * time.Second):
-		d.cmd.Process.Kill()
-		<-d.done
-	}
-	if err := vd.WaitGone(3*time.Second, d.id); err != nil {
+	if err := (vdChild{d.cmd, d.stdin, d.done, vdReply{}}).stop(d.id); err != nil {
 		log.Printf("extended display %d is still listed after its process ended (%v)", d.id, err)
 		return fmt.Errorf("macOS still lists the extended display")
 	}
@@ -502,6 +529,7 @@ func VDisplayChild(args []string) int {
 	hz := fs.Uint("hz", 30, "refresh rate")
 	hidpi := fs.Bool("hidpi", false, "Retina: half the pixel size in points")
 	slot := fs.Int("slot", 1, "which extended display (its name, and where it was left)")
+	headlessFlag := fs.Bool("headless", false, "the Mac's only display (headless.go): its own name, and never moved")
 	if fs.Parse(args) != nil {
 		return 2
 	}
@@ -511,6 +539,18 @@ func VDisplayChild(args []string) int {
 		return fail(fmt.Errorf("virtual displays aren't available here: %w", err))
 	}
 	name := extSlotName(*slot)
+	place := func(id uint32, remember bool) {
+		switch {
+		case *headlessFlag: // the only display: nothing to be placed next to
+		case remember:
+			rememberPlace(id, *slot)
+		default:
+			restorePlace(id, *slot)
+		}
+	}
+	if *headlessFlag {
+		name = headlessName
+	}
 	d, err := vd.Open(extSpecFor(name, uint32(*w), uint32(*h), float64(*hz), *hidpi))
 	if err != nil && *hidpi && (errors.Is(err, vd.ErrWrongMode) || errors.Is(err, vd.ErrRejected)) {
 		// A 1x display of the same pixels is what the viewer got before Retina.
@@ -520,7 +560,7 @@ func VDisplayChild(args []string) int {
 	if err != nil {
 		return fail(err)
 	}
-	restorePlace(d.ID(), *slot)
+	place(d.ID(), false)
 	out.Encode(map[string]any{"id": d.ID(), "retina": d.ActiveMode().HiDPI()})
 	// Note where it is every few seconds (and last thing), so a move is kept even if
 	// tailreach is restarted while it's open.
@@ -531,13 +571,13 @@ func VDisplayChild(args []string) int {
 			case <-stop:
 				return
 			case <-t.C:
-				rememberPlace(d.ID(), *slot)
+				place(d.ID(), true)
 			}
 		}
 	}()
 	io.Copy(io.Discard, os.Stdin) // returns when the parent closes it, or exits
 	close(stop)
-	rememberPlace(d.ID(), *slot)
+	place(d.ID(), true)
 	d.Close()
 	return 0
 }
