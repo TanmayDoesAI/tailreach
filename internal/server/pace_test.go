@@ -91,3 +91,28 @@ func TestPacerSteadyStream(t *testing.T) {
 		t.Errorf("worst frame waited %v, want under 40 ms (all: %v)", worst, times)
 	}
 }
+
+// The stream's first second: the encoder makes several times its 3 Mbit/s target (it
+// did, ~15 Mbit/s, measured), and the pace has to follow what it makes, not queue it.
+func TestPacerFollowsEncoder(t *testing.T) {
+	if testing.Short() {
+		t.Skip("timing")
+	}
+	s := pacedSession(t, 3_000_000) // paced at the 12 Mbit/s floor
+	for i := 0; i < 60; i++ {       // 60 x 32 KB in a second, as the encoder hands them over
+		pkts := frameOf(32_000)
+		s.mu.Lock()
+		s.noteProduced(32_000, time.Now())
+		s.mu.Unlock()
+		s.backlog.Add(32_000)
+		s.sendq <- pacedFrame{pkts, false}
+		time.Sleep(16 * time.Millisecond)
+	}
+	start := time.Now()
+	for s.backlog.Load() > 0 {
+		time.Sleep(100 * time.Microsecond)
+	}
+	if lag := time.Since(start); lag > 40*time.Millisecond {
+		t.Errorf("the last frame went out %v after it was made: the pacer fell behind the encoder", lag)
+	}
+}

@@ -86,18 +86,20 @@ type rtcSession struct {
 	twccBase int64          // first one-way delay seen, so readings stay positive
 	urgent   chan struct{}  // the transport-cc queue just jumped: run the rate controller now
 
-	mu      sync.Mutex
-	hevc    bool
-	params  [][]byte // SPS/PPS (and HEVC's VPS), sent in front of every keyframe
-	pkt     rtp.Packetizer
-	basePTS uint64 // µs of the first frame
-	baseRTP uint32
-	lastRTP uint32
-	started bool
-	lastKF  time.Time
-	lastFix time.Time // last loss repair the viewer asked for (lost)
-	kfBytes int       // size of the last keyframe: how long the next one will take to send
-	keySent bool      // the connection's first keyframe has gone out
+	mu        sync.Mutex
+	hevc      bool
+	params    [][]byte // SPS/PPS (and HEVC's VPS), sent in front of every keyframe
+	pkt       rtp.Packetizer
+	basePTS   uint64 // µs of the first frame
+	baseRTP   uint32
+	lastRTP   uint32
+	started   bool
+	lastKF    time.Time
+	lastFix   time.Time // last loss repair the viewer asked for (lost)
+	kfBytes   int       // size of the last keyframe: how long the next one will take to send
+	keySent   bool      // the connection's first keyframe has gone out
+	prodAt    time.Time // start of the current produced-rate window
+	prodBytes int64     // bytes the encoder produced in it
 
 	frameNo uint32    // frames sent, for the tag each carries (frametag.go)
 	refNo   uint32    // ...and how many of them other frames refer to
@@ -108,6 +110,7 @@ type rtcSession struct {
 	ltrOn   atomic.Bool   // the viewer repairs losses itself (direct video + LTR): keyframe requests from its <video> are ignored
 
 	sendq   chan pacedFrame // frames waiting for the pacer (sendLoop)
+	prodBps atomic.Int64    // what the encoder actually produced lately, bit/s (paceBps)
 	backlog atomic.Int64    // bytes queued for the pacer and not yet sent
 }
 
@@ -126,10 +129,19 @@ const refreshEvery = 100 * time.Millisecond
 //
 // A connection's first keyframe goes out unpaced: nothing else is in flight then, and it is
 // what the viewer is waiting to see.
+//
+// Nor is the pace ever much under what the encoder really produces (prodFactor). Pacing
+// spreads a burst over a frame or two; it mustn't hold the stream below its own output.
+// At the start the encoder makes far more than its target (a 3 Mbit/s target made ~15
+// Mbit/s for the first second, as on main), and paced at the 12 Mbit/s floor every frame
+// of that second queued behind the last: 150-230 ms late (streambench S0, on a Mac).
+// On a congested path the output follows the target anyway, so this changes nothing there.
 const (
 	paceFactor = 2.5
 	paceMin    = 12_000_000 // bit/s: a keyframe at a low rate still arrives within a few hundred ms
 	paceBurst  = 10 * 1200  // bytes: ten full packets
+	prodFactor = 1.25
+	prodWindow = 250 * time.Millisecond
 )
 
 // frameInfo is the helper's note on a frame (type 5): its LTR token and flags.
@@ -463,6 +475,7 @@ func (s *rtcSession) writeFrame(msg []byte) error {
 		size += len(p.Payload)
 		s.noRef[p.SequenceNumber%uint16(len(s.noRef))] = seqMark{p.SequenceNumber, true, noRef}
 	}
+	s.noteProduced(int64(size), time.Now())
 	s.mu.Unlock()
 	s.backlog.Add(int64(size))
 	select {
@@ -565,7 +578,19 @@ func (s *rtcSession) sendLoop() {
 }
 
 func (s *rtcSession) paceBps() float64 {
-	return max(paceMin, paceFactor*float64(s.rateBps.Load()))
+	return max(paceMin, paceFactor*float64(s.rateBps.Load()), prodFactor*float64(s.prodBps.Load()))
+}
+
+// noteProduced counts what the encoder handed over, for paceBps. Called with s.mu held.
+func (s *rtcSession) noteProduced(bytes int64, now time.Time) {
+	if s.prodAt.IsZero() {
+		s.prodAt = now
+	}
+	s.prodBytes += bytes
+	if el := now.Sub(s.prodAt); el >= prodWindow {
+		s.prodBps.Store(int64(float64(s.prodBytes*8) / el.Seconds()))
+		s.prodAt, s.prodBytes = now, 0
+	}
 }
 
 // paceBacklogMs is how long what's waiting for the pacer will take to go out.
