@@ -221,7 +221,7 @@ Tip: in the Tailscale admin console's access controls, you can also limit which 
 
 ## Wi-Fi mode (opt-in)
 
-For a phone or laptop on the same network that doesn't have Tailscale. Off by default; turn it on at the Mac with `tailreach wifi on` (it needs a device password: on Wi-Fi that password is the only key). `tailreach wifi` shows the address to open and the certificate's fingerprint.
+For a phone or laptop on the same network that doesn't have Tailscale. Off by default; turn it on at the Mac from the menu-bar icon (**Wi-Fi Mode**) or with `tailreach wifi on` (it needs a device password: on Wi-Fi that password is the only key). The menu shows a QR code to scan with the phone; `tailreach wifi` prints the address and the certificate's fingerprint.
 
 - **The browser warns once** about the certificate: tailreach made it on the Mac. Compare the fingerprint `tailreach wifi` prints if you like, then accept it.
 - **Sign in with the device password.** That browser is then trusted for 7 days; see or revoke it with the other trusted devices in settings.

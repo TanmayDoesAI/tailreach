@@ -2,11 +2,20 @@
 // keeps it running; it talks only to the local control socket (owner-only, like the settings
 // window), never the network. It ends when its stdin closes (tailreach stopped or hid it).
 import AppKit
+import CoreImage
 
 struct MenuSession: Decodable {
     let kind: String
     let viewer: String
     let guest: String?
+}
+
+/// Wi-Fi mode (lan.go): browsers on this network sign in with the device password.
+struct MenuWiFi: Decodable {
+    let enabled: Bool
+    let urls: [String]?
+    let fingerprint: String?
+    let error: String?
 }
 
 struct MenuInvite: Decodable {
@@ -30,6 +39,9 @@ struct MenuState: Decodable {
     var batteryFloor: Int?
     var power: PowerState?
     var update: UpdateInfo?
+    var passwordEnabled: Bool?
+    var localWiFi: MenuWiFi?
+    var error: String? // an op the server refused, and why
 }
 
 final class MenuBar: NSObject, NSMenuDelegate {
@@ -68,13 +80,23 @@ final class MenuBar: NSObject, NSMenuDelegate {
         send(["op": "status", "brief": true])
     }
 
-    /// Sends one op; the reply (always the full state) updates the menu.
+    /// Sends one op; the reply (always the full state) updates the menu. A refused op
+    /// replies with only its error: that is shown, and the state asked for again.
     func send(_ req: [String: Any]) {
         let sock = self.sock
         DispatchQueue.global(qos: .utility).async {
             let reply = controlRoundTrip(sock, req)
             let st = reply.flatMap { try? JSONDecoder().decode(MenuState.self, from: $0) }
             DispatchQueue.main.async {
+                if let st, let err = st.error, st.starting != true, req["op"] as? String != "status" {
+                    let alert = NSAlert()
+                    alert.messageText = "tailreach"
+                    alert.informativeText = err
+                    NSApp.activate(ignoringOtherApps: true)
+                    alert.runModal()
+                    self.refresh()
+                    return
+                }
                 self.state = st
                 self.rebuild()
             }
@@ -149,6 +171,10 @@ final class MenuBar: NSObject, NSMenuDelegate {
         menu.addItem(reachableItem(st))
 
         if st.managesLogin == true {
+            menu.addItem(wifiItem(st))
+        }
+
+        if st.managesLogin == true {
             let n = st.invites?.count ?? 0
             menu.addItem(.separator())
             menu.addItem(note(n == 0 ? "No guests" : n == 1 ? "1 guest invited" : "\(n) guests invited"))
@@ -184,6 +210,50 @@ final class MenuBar: NSObject, NSMenuDelegate {
         sub.addItem(note("The display can still sleep."))
         sub.addItem(note("With the lid closed on battery, the Mac sleeps anyway."))
         let item = NSMenuItem(title: "Keep Mac Reachable", action: nil, keyEquivalent: "")
+        item.submenu = sub
+        return item
+    }
+
+    /// Wi-Fi Mode ▸ on/off, and while on: a QR code of its address to scan with a phone,
+    /// the addresses (click to copy) and the certificate's fingerprint to compare.
+    func wifiItem(_ st: MenuState) -> NSMenuItem {
+        let sub = NSMenu()
+        sub.autoenablesItems = false
+        let w = st.localWiFi
+        let on = w?.enabled ?? false
+        let toggle = action("Allow Browsers on This Wi-Fi") { [weak self] in
+            self?.send(["op": "localWiFi", "enabled": !on])
+        }
+        toggle.state = on ? .on : .off
+        toggle.toolTip = "Phones and computers on this network can sign in with the device password, without Tailscale."
+        sub.addItem(toggle)
+        if !on && st.passwordEnabled != true {
+            sub.addItem(note("Needs a device password (Settings)"))
+            toggle.isEnabled = false
+        }
+        if on, let urls = w?.urls, let first = urls.first {
+            sub.addItem(.separator())
+            let qr = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+            qr.image = qrImage(first, size: 180)
+            qr.isEnabled = true // a disabled item draws its image dimmed
+            sub.addItem(qr)
+            sub.addItem(note("Scan with a phone on this Wi-Fi"))
+            for u in urls {
+                sub.addItem(action("Copy \(u)") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(u, forType: .string)
+                })
+            }
+            if let fp = w?.fingerprint {
+                sub.addItem(.separator())
+                sub.addItem(note("The browser warns about the certificate once."))
+                sub.addItem(note("Its SHA-256 starts \(fp.prefix(23))…"))
+            }
+        }
+        if let e = w?.error {
+            sub.addItem(note(e))
+        }
+        let item = NSMenuItem(title: on ? "Wi-Fi Mode: On" : "Wi-Fi Mode", action: nil, keyEquivalent: "")
         item.submenu = sub
         return item
     }
@@ -305,4 +375,22 @@ func runMenuBar(socketPath: String) -> Never {
     }.start()
     withExtendedLifetime(bar) { app.run() } // the status item lives as long as bar does
     exit(0)
+}
+
+/// A QR code of text, size points square, sharp (scaled by whole pixels, no smoothing).
+func qrImage(_ text: String, size: CGFloat) -> NSImage? {
+    guard let f = CIFilter(name: "CIQRCodeGenerator") else { return nil }
+    f.setValue(Data(text.utf8), forKey: "inputMessage")
+    f.setValue("M", forKey: "inputCorrectionLevel")
+    guard let code = f.outputImage else { return nil }
+    // A white margin of 4 modules round it (scanners need it, and the menu may be dark).
+    let modules = code.extent.width + 8
+    let px = size * (NSScreen.main?.backingScaleFactor ?? 2)
+    let k = max(1, (px / modules).rounded(.down))
+    let big = code.transformed(by: CGAffineTransform(scaleX: k, y: k).translatedBy(x: 4, y: 4))
+    let page = CGRect(x: 0, y: 0, width: modules * k, height: modules * k)
+    let rep = NSCIImageRep(ciImage: big.composited(over: CIImage(color: .white).cropped(to: page)))
+    let img = NSImage(size: NSSize(width: size, height: size))
+    img.addRepresentation(rep)
+    return img
 }
