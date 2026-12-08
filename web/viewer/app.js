@@ -35,6 +35,7 @@ const settings = {
   audio: store.get('audio', false),      // the Mac's sound: off unless switched on (WebRTC only)
   direct: store.get('direct', true),     // direct video: decode WebRTC frames ourselves, skipping the jitter buffer
   keySet: store.get('keySet', 'edit'),   // the extra keys row: 'edit' (⌘C, ⌘V…) or 'code' (esc, ⌃C, |, ~…)
+  clipSync: store.get('clipSync', true), // on a computer: the clipboard follows you both ways (clipShared below)
 };
 document.body.classList.toggle('bar-mini', settings.barMini);
 document.body.classList.toggle('keys-code', settings.keySet === 'code');
@@ -360,6 +361,17 @@ document.addEventListener('visibilitychange', () => {
   else connect();
 });
 window.addEventListener('pagehide', leave);
+// ⌘W, ⌘Q and ⌘R meant for the Mac would close or reload this tab: outside full screen the
+// browser keeps those keys. So while ⌘ or Ctrl is held on a computer, leaving asks first.
+// (Our own navigations never happen with a key held, so they aren't asked about.)
+let cmdHeld = false;
+const trackCmd = (e) => { cmdHeld = e.metaKey || e.ctrlKey; };
+document.addEventListener('keydown', trackCmd, true);
+document.addEventListener('keyup', trackCmd, true);
+window.addEventListener('blur', () => { cmdHeld = false; });
+window.addEventListener('beforeunload', (e) => {
+  if (cmdHeld && ws && !watching) { e.preventDefault(); e.returnValue = ''; }
+});
 
 async function keepAwake() {
   try { wakeLock = await navigator.wakeLock?.request('screen'); } catch {}
@@ -1684,6 +1696,13 @@ document.addEventListener('keydown', (e) => {
   const k = named || (chord ? (e.altKey ? keyOf(e) : e.key.toLowerCase()) : e.key);
   if (e.repeat && !heldKeys.has(e.code)) return;
   const all = [...new Set([...mods(), ...m])];
+  if (k === 'v' && (/Mac/.test(navigator.platform) ? e.metaKey : e.ctrlKey) && !e.repeat && !fromSoftKbd && clipShared() && !watching) {
+    // Paste: this computer's clipboard goes to the Mac first, then the keys are pressed
+    // there (waiting at most a moment, e.g. while the browser asks the first time).
+    const press = () => { send({ t: 'key', k, m: all, down: true }); send({ t: 'key', k, m: all, down: false }); };
+    Promise.race([clipPush(true), new Promise((r) => setTimeout(r, 1500))]).then(press, press);
+    return;
+  }
   heldKeys.set(e.code, { k, m: all });
   send({ t: 'key', k, m: all, down: true, rep: e.repeat });
 });
@@ -1901,6 +1920,11 @@ let clipWaiter = null;
 function onMacClipboard(ev) {
   macClip = ev.s;
   if (clipWaiter) { clipWaiter(ev.s); clipWaiter = null; return; }
+  if (ev.auto && clipShared() && document.hasFocus()) {
+    // Copied on the Mac: it's on this computer's clipboard too, as if it were one machine.
+    navigator.clipboard.writeText(ev.s).then(() => { clipAgreed = ev.s; }, () => {});
+    return;
+  }
   if (ev.auto) {
     $('#toastText').textContent = `Mac copied: ${ev.s.replace(/\s+/g, ' ').slice(0, 60)}`;
     $('#toast').classList.remove('hidden');
@@ -1908,6 +1932,33 @@ function onMacClipboard(ev) {
     onMacClipboard.t = setTimeout(() => $('#toast').classList.add('hidden'), 6000);
   }
 }
+
+// ---- shared clipboard, on a computer ----
+// With a mouse and keyboard (a MacBook driving a Mac mini) the clipboard should simply be
+// one: the Mac's copies land here (above), what was copied here is put on the Mac's when
+// this tab gets the focus back, and ⌘V / Ctrl+V pastes this computer's clipboard on the
+// Mac. Only where the browser lets a page read the clipboard once allowed (Chrome, Edge):
+// Safari asks on every read, and phones keep the toast and the panel's buttons.
+// Never for view-only watchers: the Mac doesn't send them its clipboard, nor take theirs.
+const finePointer = !!window.matchMedia?.('(pointer: fine)').matches;
+let clipRead = 'unknown';   // 'granted' | 'prompt' | 'denied' | 'unknown' (can't ask: Safari, Firefox)
+let clipAgreed = '';        // the text both clipboards last held: nothing to send again
+function clipShared() { return settings.clipSync && finePointer && clipRead !== 'unknown' && !!navigator.clipboard?.readText; }
+navigator.permissions?.query({ name: 'clipboard-read' }).then((p) => {
+  clipRead = p.state;
+  p.onchange = () => { clipRead = p.state; };
+  $('#clipSyncItem').classList.toggle('hidden', !finePointer);
+}, () => {});
+// This computer's clipboard → the Mac's, if it changed. Reads only once allowed (no prompt
+// out of nowhere: the first ⌘V or the panel's Paste asks).
+async function clipPush(ask) {
+  if (!clipShared() || clipRead === 'denied' || (!ask && clipRead !== 'granted') || watching) return;
+  try {
+    const t = await navigator.clipboard.readText();
+    if (t && t !== clipAgreed && t !== macClip) { clipAgreed = t; send({ t: 'clip-set', s: t }); }
+  } catch {}
+}
+window.addEventListener('focus', () => clipPush(false));
 
 function copyToPhone(textPromise) {
   // ClipboardItem accepts a promise, so the write still counts as part of the tap.
@@ -2290,6 +2341,8 @@ document.addEventListener('click', (e) => {
 });
 $('#speed').value = settings.speed;
 $('#natural').checked = settings.natural;
+$('#clipSync').checked = settings.clipSync;
+$('#clipSync').addEventListener('change', (e) => { settings.clipSync = e.target.checked; store.set('clipSync', settings.clipSync); });
 $('#speed').addEventListener('input', (e) => { settings.speed = +e.target.value; store.set('speed', settings.speed); });
 $('#natural').addEventListener('change', (e) => { settings.natural = e.target.checked; store.set('natural', settings.natural); });
 $('#direct').checked = settings.direct;
