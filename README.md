@@ -229,6 +229,17 @@ For a phone or laptop on the same network that doesn't have Tailscale. Off by de
 - **Only your network:** it listens only on the Mac's private (home or office) addresses and refuses anything else. 5 wrong passwords lock that address (15 minutes, doubling up to a day), and 20 from the whole network lock Wi-Fi sign-in for 15 minutes. None of this can lock you out over Tailscale.
 - `tailreach wifi off` ends it and every Wi-Fi session. Turning the device password off turns it off too. Don't use it on networks you don't trust (cafés, hotels).
 
+## A Mac with no monitor (a Mac mini far away)
+
+tailreach works on a Mac with no display connected: when a viewer starts and the Mac has no display at all, tailreach gives it one, sized to that viewer's screen. macOS makes it the main display (it's the only one). It stays while tailreach runs, and goes as soon as a monitor or an HDMI dummy plug is connected.
+
+For a Mac that is far away, e.g. a Mac mini in a data center:
+
+- **Allow a direct connection:** start tailreach with `--ts-port 41641` (any fixed UDP port), and allow that UDP port in at the firewall in front of the Mac. Without a direct path, Tailscale relays the stream over TCP, which is slower and stalls when packets are lost (the viewer shows **relayed**).
+- **On a laptop, use Chrome or Edge:** in full screen, ⌘W, ⌘Q and the other shortcuts go to the Mac, and with **Shared clipboard** (in ⋯, on by default) copy and paste work across both machines (Chrome asks once to allow it).
+- **Long distances are fine:** resends and the bitrate follow the measured round trip.
+- **Plan for restarts:** tailreach runs only once you're logged in. Turn on automatic login (which needs FileVault off), or keep a way to log in from afar: Tailscale's system service with Screen Sharing.
+
 ## Lock screen, sleep and restarts
 
 - **Locked Mac:** your phone shows "Mac is locked". Type the Mac password and it's entered on the real lock screen through the Mac's own Screen Sharing. The fast stream then resumes. Screen Sharing must be on.
