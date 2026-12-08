@@ -207,6 +207,11 @@ func run(o options) error {
 		log.Printf("✓ This device: %s/", base)
 	}
 
+	if sec.cfg.LocalWiFi && a.auth2 != nil && sec.required() { // Wi-Fi mode, if it was left on (lan.go)
+		if err := a.startLAN(); err != nil {
+			log.Printf("Wi-Fi mode: %v", err)
+		}
+	}
 	go func() { log.Fatal(http.Serve(ln80, a.plainHandler())) }()
 	return (&http.Server{Handler: a.handler(), ReadHeaderTimeout: 10 * time.Second}).Serve(ln443)
 }

@@ -50,6 +50,7 @@ type secConfig struct {
 	MenuBar         *bool  `json:"menuBar,omitempty"`        // nil = shown
 	PasswordEnabled bool   `json:"passwordEnabled"`
 	NoUpdateCheck   bool   `json:"noUpdateCheck,omitempty"` // don't ask GitHub for new releases
+	LocalWiFi       bool   `json:"localWiFi,omitempty"`     // Wi-Fi mode (lan.go): off unless turned on here
 	Hash            []byte `json:"hash,omitempty"`
 	Salt            []byte `json:"salt,omitempty"`
 }
@@ -372,11 +373,37 @@ func (a *app) control(req map[string]any) map[string]any {
 			return map[string]any{"error": "Set a password first."}
 		}
 		s.cfg.PasswordEnabled = on
+		if !on {
+			s.cfg.LocalWiFi = false // the password is Wi-Fi mode's only key
+		}
 		s.saveLocked()
 		s.mu.Unlock()
+		if !on {
+			a.stopLAN()
+		}
 		a.audit("password-enabled", "this Mac", map[bool]string{true: "on", false: "off"}[on])
 		if on {
 			stopAllSessions()
+		}
+	case "localWiFi": // Wi-Fi mode (lan.go): browsers on this network, with the device password
+		on, _ := req["enabled"].(bool)
+		if on && a.auth2 == nil {
+			return map[string]any{"error": "This Mac is reached through your hub: Wi-Fi mode is for a Mac that signs people in itself."}
+		}
+		if on && !s.required() {
+			return map[string]any{"error": "Set and turn on a device password first: on Wi-Fi it is the only key."}
+		}
+		s.mu.Lock()
+		s.cfg.LocalWiFi = on
+		s.saveLocked()
+		s.mu.Unlock()
+		a.audit("wifi-mode", "this Mac", map[bool]string{true: "on", false: "off"}[on])
+		if on {
+			if err := a.startLAN(); err != nil {
+				return map[string]any{"error": "Wi-Fi mode: " + err.Error()}
+			}
+		} else {
+			a.stopLAN()
 		}
 	case "keepAwake", "awakeOnBattery":
 		on, _ := req["enabled"].(bool)
@@ -595,6 +622,7 @@ func (a *app) control(req map[string]any) map[string]any {
 	st["owner"] = a.owner
 	st["managesLogin"] = a.auth2 != nil
 	st["mode"] = a.mode()
+	st["localWiFi"] = lanStatus()
 	if a.auth2 == nil {
 		st["hub"] = a.opt.via
 	}

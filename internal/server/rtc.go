@@ -173,9 +173,15 @@ type pacedFrame struct {
 // having checked it can decode it), else H.264, and Opus sound if sound. onKeyframe is
 // called when the browser asks for one; onInput for each command arriving on a data
 // channel, with a way to answer on it.
-func (a *app) newRTC(offer string, hevc, sound bool, onKeyframe, onConnected, onFailed func(),
+//
+// lanIP is "" for a tailnet viewer (media on our tailnet address), or for Wi-Fi mode
+// (lan.go) the Mac's LAN address the viewer reached.
+func (a *app) newRTC(lanIP, offer string, hevc, sound bool, onKeyframe, onConnected, onFailed func(),
 	onInput func(msg []byte, reply func([]byte))) (*rtcSession, string, error) {
 	mux, err := a.iceMux()
+	if lanIP != "" {
+		mux, err = lanICEMux(lanIP)
+	}
 	if err != nil {
 		return nil, "", err
 	}

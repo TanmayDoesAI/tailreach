@@ -729,7 +729,11 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 			if old := rtc.Swap(nil); old != nil {
 				old.close()
 			}
-			sess, answer, err := a.newRTC(sdp, hevc.Load(), sound.Load(),
+			lanLocal := "" // Wi-Fi mode: media over the LAN address the page came in on
+			if p := lanPeerOf(r); p != nil {
+				lanLocal = p.local
+			}
+			sess, answer, err := a.newRTC(lanLocal, sdp, hevc.Load(), sound.Load(),
 				func() { toHelper(map[string]any{"t": "kf"}) },
 				func() { // connected: switch video over with a fresh keyframe (SPS/PPS in front)
 					if cfg := lastConfig.Load(); cfg != nil {
@@ -850,6 +854,9 @@ func secondScreens() []string {
 // viewerName is the tailnet device on the other end (as forwarded by the hub, if any).
 // A guest is named by their login too, so logs, the settings window and "in use" say so.
 func (a *app) viewerName(r *http.Request) string {
+	if p := lanPeerOf(r); p != nil { // Wi-Fi mode: no tailnet name, never a hub header
+		return "Wi-Fi browser at " + p.ip
+	}
 	if v := r.Header.Get("X-Tailreach-Viewer"); v != "" && a.auth2 == nil && a.fromHub(r) {
 		return v
 	}
@@ -953,6 +960,10 @@ func (a *app) warnBeforeSignOut(ctx context.Context, r *http.Request, reply func
 // stillSignedIn re-checks a request's sign-in: the owner's password trust and session, or
 // a guest's invite (removed, ended or changed means out) and their own session.
 func (a *app) stillSignedIn(r *http.Request) bool {
+	if p := lanPeerOf(r); p != nil { // Wi-Fi mode: still on, and this browser still trusted
+		_, ok := a.sec.lanTrustValid(p.trust)
+		return ok && lanState.on.Load()
+	}
 	if g := guestOf(r); g != nil {
 		inv, ok := a.invites.get(g.Login)
 		return ok && inv.ViewOnly == g.ViewOnly && a.auth2.validFor(r, g.Login)
