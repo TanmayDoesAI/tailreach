@@ -24,6 +24,7 @@ The encoder's bitrate is set four times a second by `rateCtl` (`ratectl.go`). Th
 
 **Signals**
 - **Queue:** the server pings the viewer every 250 ms over the unordered `move` data channel (`sping`/`spong`). Round-trip time minus its recent floor is the standing queue on the path, the main signal. A missing pong for 1.5 s counts as a severe queue.
+- **Queue, from transport-cc:** the browser's transport-wide feedback says when each packet arrived, every 50–100 ms. With our send times that is every packet's one-way delay; each feedback's smallest delay, less its recent floor, is a second queue reading, and the larger of the two is used (`twcc.go`). A jump of 150 ms between feedback messages runs the controller at once rather than at its next tick. Only the arrival times are used: pion's congestion control (GCC) stays out.
 - **Loss:** from the phone's RTCP receiver reports, counted once per report.
 
 **Behaviour**
@@ -41,6 +42,16 @@ The encoder's bitrate is set four times a second by `rateCtl` (`ratectl.go`). Th
 **Over a DERP relay** (TCP, shared) the maximum is 8 Mbit/s: anything above what it carries queues inside it, where the loss signal can't see it.
 
 **Retransmits.** Without a limit, every dip ended in a retransmit storm, about 3000 drops a second. `nackLimiter` caps resends: at most two per packet, at least 80 ms apart, and within 30% of the current bitrate.
+
+## Losses on the direct-video path
+
+Direct video (frames decoded with WebCodecs as they arrive, see `app.js`) handles losses itself, which `<video>` can't do well: libwebrtc holds every frame after a gap until a keyframe.
+
+- **Every frame is tagged** (`frametag.go`) with an SEI message decoders skip: its number, how many reference frames have been sent, and flags (acknowledge me, I repair a loss, nothing refers to me).
+- **A gap waits 100 ms** for the missing frame, since frames can arrive out of order while a resend is on its way. A gap of frames nothing refers to needs nothing. Any other gap stops decoding (the last good picture stays, instead of smeared garbage) and the viewer asks for a repair (`lost`, rate limited).
+- **LTR (opt-in, `?ltr=1`):** the encoder keeps long-term references. The viewer acknowledges frames once decoded (`lack`, mapped back to the encoder's token), and a loss is repaired with a P-frame that refers to an acknowledged frame: a few KB, where a keyframe is 340–460 KB. Without LTR the repair is a keyframe.
+- **While LTR repairs losses,** keyframe requests from the hidden `<video>` are ignored, and after 2 s of healthy direct video the `<video>` gets only keyframes, so the phone decodes the stream once instead of twice. Any decoder trouble switches both back at once.
+- **Temporal layers (opt-in, `?ltr=1&layers=1`):** every other frame is one nothing refers to, and while LTR is on, lost packets of those frames aren't resent.
 
 ## Resolution follows the bitrate
 
