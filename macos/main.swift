@@ -33,6 +33,9 @@
 //             [u16 x, y, w, h][u16 frame w, h][PNG], within {"t":"tilecredit","bytes":N} (renewed 4x a
 //             second). {"t":"tilereset"} sends them all again; {"t":"tiles","on":false} stops.
 //             All three come from tailreach only.
+//             "only" and "second" in "start" (tailreach only): a device's second screen, its
+//             own helper. Capture only that display (no falling back to another one), and
+//             show this helper's panel below the first one.
 import AppKit
 import ApplicationServices
 import AVFoundation
@@ -703,6 +706,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     let tiles = Tiles()
     let damage = Damage()
     private var seq: UInt32 = 0               // captures so far (a tile names the one it's from)
+    var onlyDisplay = false                   // a second screen: its own display or nothing, never another
 
     /// While the path is backed up (tailreach sees a deep queue), frames that would only
     /// queue behind it aren't encoded at all. Skipping a frame before the encoder costs
@@ -758,9 +762,10 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            guard let d = content.displays.first(where: { $0.displayID == display })
-                    ?? content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first else {
-                event(["t": "error", "msg": "no display"])
+            let fallback = onlyDisplay ? nil
+                : content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first
+            guard let d = content.displays.first(where: { $0.displayID == display }) ?? fallback else {
+                event(["t": "error", "msg": onlyDisplay ? "the second screen's display is gone" : "no display"])
                 return
             }
             // Leave our own "screen shared" panel out of the stream.
@@ -999,6 +1004,8 @@ final class Input {
     }
 
     func move(to p: CGPoint, mods: CGEventFlags) {
+        // A second screen's pointer stays on its own display: none (it's gone) means no move.
+        if capture.onlyDisplay, bounds.isEmpty { return }
         let p = clamp(p)
         let (type, btn): (CGEventType, CGMouseButton) =
             down[0] ? (.leftMouseDragged, .left) : down[1] ? (.rightMouseDragged, .right) : (.mouseMoved, .left)
@@ -1018,8 +1025,12 @@ final class Input {
         move(to: CGPoint(x: p.x + dx, y: p.y + dy), mods: mods)
     }
 
+    /// A second screen acts only where the pointer is on its own display: the pointer is the
+    /// Mac's one, and whoever has the Mac may just have moved it to another screen.
+    private var away: Bool { capture.onlyDisplay && !bounds.contains(pos) }
+
     func button(_ b: Int, down isDown: Bool, clicks: Int, mods: CGEventFlags) {
-        guard (0...2).contains(b) else { return }
+        guard (0...2).contains(b), !(isDown && away) else { return }
         let types: [(CGEventType, CGEventType)] = [(.leftMouseDown, .leftMouseUp), (.rightMouseDown, .rightMouseUp), (.otherMouseDown, .otherMouseUp)]
         let e = CGEvent(mouseEventSource: src, mouseType: isDown ? types[b].0 : types[b].1,
                         mouseCursorPosition: pos, mouseButton: CGMouseButton(rawValue: UInt32(b))!)
@@ -1040,7 +1051,7 @@ final class Input {
     /// (began/changed/ended) or a momentum phase (begin/continue/end), so Mac apps glide,
     /// decelerate and rubber-band natively.
     func scroll(_ dx: Double, _ dy: Double, phase: String?, momentum: String?) {
-        guard let e = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 2,
+        guard !away, let e = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 2,
                               wheel1: Int32(dy.rounded()), wheel2: Int32(dx.rounded()), wheel3: 0) else { return }
         e.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
         e.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: dy)
@@ -1289,6 +1300,13 @@ func handle(_ c: [String: Any]) {
         let viewer = c["viewer"] as? String ?? "a device"
         let guest = c["guest"] as? String ?? "" // set by tailreach only, never by the viewer
         let viewOnly = c["viewOnly"] as? Bool ?? false
+        let second = c["second"] as? Bool ?? false // tailreach only: this helper is a device's second screen
+        capture.onlyDisplay = c["only"] as? Bool ?? false // tailreach only
+        if capture.onlyDisplay {
+            // Input goes to this display from now on, not to whatever this helper showed
+            // before its capture has started.
+            shownDisplay = CGDirectDisplayID(max(0, min(num(c["display"]), Double(UInt32.max))))
+        }
         let display = CGDirectDisplayID(max(0, min(num(c["display"]), Double(UInt32.max))))
         if !AXIsProcessTrusted() {
             event(["t": "warn", "msg": "Accessibility permission is needed for mouse and keyboard control"])
@@ -1300,7 +1318,7 @@ func handle(_ c: [String: Any]) {
                 lockWatcher.reset()
                 refreshKeyLayout()
                 cursorWatcher.reset()
-                panel.show(viewer: viewer, guest: guest, viewOnly: viewOnly) // shown before capture starts, so it can be left out of it
+                panel.show(viewer: viewer, guest: guest, viewOnly: viewOnly, below: second) // shown before capture starts, so it can be left out of it
                 sendDisplays()
             }
             await capture.start(maxW: max(320, w), maxH: max(240, h), fps: (10...120).contains(fps) ? fps : 60,

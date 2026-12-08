@@ -28,7 +28,9 @@ final class SharePanel {
 
     /// Shown while the screen is being captured; hidden as soon as it stops. A guest
     /// (someone the owner invited) is named by their Tailscale login.
-    func show(viewer: String, guest: String = "", viewOnly: Bool = false) {
+    /// below: a second screen's helper, whose panel goes under the main one's (each helper
+    /// has its own).
+    func show(viewer: String, guest: String = "", viewOnly: Bool = false, below: Bool = false) {
         if !panel.isVisible {
             model.started = Date()
             // On a physical screen, not the virtual one: it's excluded from capture, so on a
@@ -37,7 +39,8 @@ final class SharePanel {
                 (s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID).map(CGDisplayIsBuiltin) == 1
             }
             if let f = (physical ?? NSScreen.main)?.visibleFrame {
-                panel.setFrameOrigin(NSPoint(x: f.maxX - panel.frame.width - 12, y: f.maxY - panel.frame.height - 12))
+                let drop = below ? panel.frame.height + 8 : 0
+                panel.setFrameOrigin(NSPoint(x: f.maxX - panel.frame.width - 12, y: f.maxY - panel.frame.height - 12 - drop))
             }
         }
         model.viewer = viewer
