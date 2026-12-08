@@ -46,6 +46,9 @@ func main() {
 		case "menubar":
 			exitOn(menuBarCmd(os.Args[2:]))
 			return
+		case "wifi":
+			exitOn(wifiCmd(os.Args[2:]))
+			return
 		case "settings":
 			exitOn(openSettings(os.Args[2:]))
 			return

@@ -215,3 +215,43 @@ func menuBarCmd(args []string) error {
 	fmt.Println(map[bool]string{true: "✓ Menu-bar icon on", false: "✓ Menu-bar icon off (tailreach keeps running; `tailreach menubar on` brings it back)"}[on])
 	return nil
 }
+
+// wifiCmd turns Wi-Fi mode on or off, or shows it: browsers on this Mac's local network can
+// sign in with the device password, without Tailscale (see lan.go).
+func wifiCmd(args []string) error {
+	fs := flag.NewFlagSet("wifi", flag.ExitOnError)
+	state := fs.String("state", server.DefaultStateDir(), "state directory of the running tailreach")
+	fs.Parse(args)
+	req := map[string]any{"op": "status"}
+	switch fs.Arg(0) {
+	case "on", "off":
+		req = map[string]any{"op": "localWiFi", "enabled": fs.Arg(0) == "on"}
+	case "", "status":
+	default:
+		return errors.New("usage: tailreach wifi [on|off|status]")
+	}
+	st, err := controlCall(*state, req)
+	if err != nil {
+		return fmt.Errorf("tailreach isn't running: %v", err)
+	}
+	if e, _ := st["error"].(string); e != "" {
+		return errors.New(e)
+	}
+	w, _ := st["localWiFi"].(map[string]any)
+	if on, _ := w["enabled"].(bool); !on {
+		fmt.Println("Wi-Fi mode is off (`tailreach wifi on` to let browsers on this network sign in with the device password).")
+		return nil
+	}
+	fmt.Println("✓ Wi-Fi mode is on. On a phone or laptop on the same network, open:")
+	urls, _ := w["urls"].([]any)
+	for _, u := range urls {
+		fmt.Println("   ", u)
+	}
+	if e, _ := w["error"].(string); e != "" {
+		fmt.Println("  (" + e + ")")
+	}
+	fmt.Println("The browser warns about the certificate once. It was made on this Mac; its SHA-256 is:")
+	fmt.Println("   ", w["fingerprint"])
+	fmt.Println("Sign in with the device password. `tailreach wifi off` ends it and every Wi-Fi session.")
+	return nil
+}
