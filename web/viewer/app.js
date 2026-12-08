@@ -532,6 +532,16 @@ let directDec = null, directWorker = null, directOn = false, directKey = true, d
 let directCfg = null;    // the decoder setup this browser takes, or null: no direct video
 let directFed = 0, directLastOut = 0;   // frames given to the decoder since it last gave one back, and when that was
 let directErrors = [];   // recent decoder failures; too many and this session goes back to <video>
+// Whether every frame also goes on to the hidden <video>. With LTR, once direct video has run
+// well for a moment, only keyframes do: the phone decodes the stream once, not twice.
+let directNative = true, directOnlyTimer = 0;
+function setDirectNative(on) {
+  clearTimeout(directOnlyTimer);
+  if (directNative === on) return;
+  directNative = on;
+  directWorker?.postMessage({ native: on });
+  dlog('frames to the <video> too:', on);
+}
 
 // No description: WebRTC frames are Annex B, with the parameter sets in each keyframe.
 async function directConfig() {
@@ -562,8 +572,9 @@ function startDirect(receiver) {
       const { readable, writable } = receiver.createEncodedStreams();
       readable.pipeThrough(new TransformStream({
         transform(frame, out) {
-          directFeed({ data: frame.data.slice(0), key: frame.type === 'key', ts: frame.timestamp });
-          out.enqueue(frame);
+          const key = frame.type === 'key';
+          directFeed({ data: frame.data.slice(0), key, ts: frame.timestamp });
+          if (directNative || key) out.enqueue(frame);
         },
       })).pipeTo(writable).catch(() => {});
     }
@@ -733,7 +744,10 @@ function directFrame(frame) {
   }
   if (!directOn) {
     directOn = true; document.body.classList.add('direct'); markDirect();
-    if (ltrWanted()) send({ t: 'ltr', on: true });   // the Mac may now ignore the <video>'s keyframe requests
+    if (ltrWanted()) {
+      send({ t: 'ltr', on: true });   // the Mac may now ignore the <video>'s keyframe requests
+      directOnlyTimer = setTimeout(() => { if (directOn) setDirectNative(false); }, 2000);
+    }
   }
   // Drawn the moment it's decoded, not at the next animation frame: the canvas is
   // desynchronized, so it reaches the screen without waiting for the page's own refresh.
@@ -764,6 +778,7 @@ function directGiveUp(why) {
   directOn = false;
   document.body.classList.remove('direct');
   markDirect();
+  setDirectNative(true);
   send({ t: 'ltr', on: false });   // the <video> recovers by itself again: keyframe requests count
 }
 
@@ -779,6 +794,8 @@ function stopDirect() {
   directDec = directWorker = null;
   directKey = true;
   directOn = false;
+  directNative = true;   // a new worker starts passing everything on
+  clearTimeout(directOnlyTimer);
   tagReset();
   document.body.classList.remove('direct');
 }
