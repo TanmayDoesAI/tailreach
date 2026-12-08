@@ -109,6 +109,9 @@ body.dragging-bar #bar { box-shadow: 0 12px 40px rgba(0,0,0,.5); }
 body.bar-mini #bar > :not(#grip) { display: none; }
 body.bar-mini #grip { width: 40px; }
 body.kbd-open #keys { display: flex; }
+/* The extra keys row holds one set at a time: editing (the default) or code and the terminal. */
+body:not(.keys-code) #keys [data-set="code"], body.keys-code #keys [data-set="edit"] { display: none; }
+body.keys-code #keySetBtn { color: var(--text); }
 body:not([data-state="on"]) #bar, body:not([data-state="on"]) #keys,
 body.locked #bar, body.locked #keys,
 body.bar-hidden #bar, body.bar-hidden #keys { display: none; }

@@ -34,8 +34,10 @@ const settings = {
   codec: store.get('codec', 'auto'),     // 'auto' = HEVC when this browser can play it, else H.264
   audio: store.get('audio', false),      // the Mac's sound: off unless switched on (WebRTC only)
   direct: store.get('direct', true),     // direct video: decode WebRTC frames ourselves, skipping the jitter buffer
+  keySet: store.get('keySet', 'edit'),   // the extra keys row: 'edit' (⌘C, ⌘V…) or 'code' (esc, ⌃C, |, ~…)
 };
 document.body.classList.toggle('bar-mini', settings.barMini);
+document.body.classList.toggle('keys-code', settings.keySet === 'code');
 
 const canvas = $('#screen');
 const ctx2d = canvas.getContext('2d', { alpha: false, desynchronized: true });
@@ -1897,6 +1899,12 @@ const actions = {
     location.assign('/login');
   },
   keyboard: toggleKeyboard,
+  keySet: () => {
+    settings.keySet = settings.keySet === 'code' ? 'edit' : 'code';
+    store.set('keySet', settings.keySet);
+    document.body.classList.toggle('keys-code', settings.keySet === 'code');
+    $('#keySetBtn').setAttribute('aria-label', settings.keySet === 'code' ? 'Switch to editing keys' : 'Switch to keys for code and the terminal');
+  },
   fullscreen: toggleFullscreen,
   more: () => openSheet($('#more').classList.contains('hidden')),
   close: () => { openSheet(false); openExtend(false); },
@@ -2047,6 +2055,7 @@ document.addEventListener('click', (e) => {
   if ('close' in d && b.closest('#more')) openSheet(false);
   if (d.act) actions[d.act]?.();
   if (d.key) sendKey(d.key);
+  if (d.text) sendText(d.text);
   if (d.media) send({ t: 'media', k: d.media });
   if (d.combo) {
     const parts = d.combo.split('+');

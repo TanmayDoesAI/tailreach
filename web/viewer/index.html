@@ -67,16 +67,26 @@
 
   <!-- Extra keys, shown with the keyboard -->
   <nav id="keys" class="capsule">
+    <button data-act="keySet" id="keySetBtn" class="key text" aria-label="Switch to keys for code and the terminal">&lt;/&gt;</button>
     <button data-key="tab" class="key text">tab</button>
     <button data-key="left" data-icon="arrowLeft" aria-label="Left"></button>
     <button data-key="up" data-icon="arrowUp" aria-label="Up"></button>
     <button data-key="down" data-icon="arrowDown" aria-label="Down"></button>
     <button data-key="right" data-icon="arrowRight" aria-label="Right"></button>
     <span class="sep"></span>
-    <button data-combo="cmd+c" class="key text">⌘C</button>
-    <button data-combo="cmd+v" class="key text">⌘V</button>
-    <button data-combo="cmd+z" class="key text">⌘Z</button>
-    <button data-combo="cmd+a" class="key text">⌘A</button>
+    <button data-set="edit" data-combo="cmd+c" class="key text">⌘C</button>
+    <button data-set="edit" data-combo="cmd+v" class="key text">⌘V</button>
+    <button data-set="edit" data-combo="cmd+z" class="key text">⌘Z</button>
+    <button data-set="edit" data-combo="cmd+a" class="key text">⌘A</button>
+    <!-- Code and the terminal: what a phone keyboard hides away -->
+    <button data-set="code" data-key="esc" class="key text">esc</button>
+    <button data-set="code" data-combo="ctrl+c" class="key text">⌃C</button>
+    <button data-set="code" data-combo="cmd+k" class="key text">⌘K</button>
+    <button data-set="code" data-text="|" class="key text">|</button>
+    <button data-set="code" data-text="~" class="key text">~</button>
+    <button data-set="code" data-text="/" class="key text">/</button>
+    <button data-set="code" data-text="-" class="key text">-</button>
+    <button data-set="code" data-text="`" class="key text">`</button>
   </nav>
 
   <!-- Another device has the Mac -->
