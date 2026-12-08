@@ -550,7 +550,7 @@ func (b *bench) onRTP(p []byte) {
 	// from the first packet and the run's minimum is subtracted at the end.
 	tsMs := float64(int32(pkt.Timestamp-b.firstRTPTs)) * 1000 / 90000
 	lat := float64(now.UnixNano())/1e6 - b.firstRTPArr - tsMs
-	if b.tsDump < 120 && os.Getenv("MD_TSDEBUG") != "" {
+	if os.Getenv("MD_TSDEBUG") != "" && pkt.Marker && float64(now.UnixNano())/1e6-b.firstRTPArr < 2500 { // each frame's last packet, first 2.5 s
 		b.tsDump++
 		fmt.Printf("pkt seq=%d ts=%d tsMs=%.1f arrMs=%.1f lat=%.1f\n",
 			pkt.SequenceNumber, pkt.Timestamp, tsMs, float64(now.UnixNano())/1e6-b.firstRTPArr, lat)
@@ -691,6 +691,12 @@ func (b *bench) finish() report {
 		lat.normalizeRTC() // deviations around steady state; the absolute level is the floor
 	}
 	b.rep.Latency = lat.summary()
+	// Per second too, on the same base: where in the run a tail comes from.
+	for i := range b.rep.Series {
+		if l := b.secLats[b.rep.Series[i].T]; len(l) > 0 {
+			b.rep.Series[i].LatP95 = pct(l, 0.95) - lat.base
+		}
+	}
 
 	// The floor anchors rtc-mode deviations: it's the absolute capture→deliver
 	// latency measured on the WebSocket frames that flow while WebRTC connects.
