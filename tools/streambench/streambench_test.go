@@ -1,7 +1,9 @@
 package main
 
 import (
+	"encoding/binary"
 	"fmt"
+	"github.com/pion/rtp"
 	"net"
 	"testing"
 	"time"
@@ -230,5 +232,50 @@ func TestQueueOnlyCountsWaiting(t *testing.T) {
 	}
 	if _, queued := p.admit(1000, now); !queued {
 		t.Fatal("datagram past the burst should wait in the queue")
+	}
+}
+
+// The bench's -ltr viewer: a lost reference frame is noticed after the gap wait, a repair is
+// asked for once, and an LTR refresh ends the loss; a frame nothing refers to may go missing.
+func TestLTRViewer(t *testing.T) {
+	b := &bench{}
+	v := &ltrViewer{b: b, got: map[uint16]bool{}, bytes: map[uint32]int{}, keys: map[uint32]bool{}}
+	tag := func(n, r uint32, flags byte) []byte {
+		rb := append([]byte{5, 25}, tagUUID...)
+		rb = binary.BigEndian.AppendUint32(rb, n)
+		rb = binary.BigEndian.AppendUint32(rb, r)
+		return append(append([]byte{6}, rb...), flags, 0x80)
+	}
+	t0 := time.Unix(100, 0)
+	seq := uint16(65530) // wraps on the way
+	frame := func(n, r uint32, flags byte, at time.Duration, drop bool) {
+		ts := n * 1500
+		if !drop {
+			v.onPacket(&rtp.Packet{Header: rtp.Header{SequenceNumber: seq, Timestamp: ts}, Payload: tag(n, r, flags)}, t0.Add(at))
+			v.onPacket(&rtp.Packet{Header: rtp.Header{SequenceNumber: seq + 1, Timestamp: ts, Marker: true}, Payload: []byte{0x41, 1, 2}}, t0.Add(at))
+		}
+		seq += 2
+	}
+	frame(1, 1, 0, 0, false)
+	frame(2, 1, tagNoRef, 16*time.Millisecond, true) // unreferenced frame lost: harmless
+	frame(3, 2, 0, 33*time.Millisecond, false)
+	frame(4, 3, 0, 50*time.Millisecond, true) // reference frame lost
+	frame(5, 4, 0, 66*time.Millisecond, false)
+	v.step(t0.Add(120 * time.Millisecond))
+	if v.lost {
+		t.Fatal("loss declared before the gap wait ran out")
+	}
+	v.step(t0.Add(200 * time.Millisecond))
+	if !v.lost || v.st.Losses != 1 {
+		t.Fatalf("lost=%v losses=%d after the wait, want a loss", v.lost, v.st.Losses)
+	}
+	frame(6, 5, tagRefresh, 250*time.Millisecond, false)
+	frame(7, 6, 0, 266*time.Millisecond, false)
+	v.step(t0.Add(300 * time.Millisecond))
+	if v.lost || len(v.st.Repairs) != 1 || v.st.RepairKeys != 0 || v.last.n != 6 && v.last.n != 7 {
+		t.Errorf("after the refresh: lost=%v repairs=%v keys=%d last=%d", v.lost, v.st.Repairs, v.st.RepairKeys, v.last.n)
+	}
+	if v.st.Losses != 1 {
+		t.Errorf("losses %d, want 1 (the unreferenced frame doesn't count)", v.st.Losses)
 	}
 }

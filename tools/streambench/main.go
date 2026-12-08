@@ -3,6 +3,7 @@
 //
 //	go run ./tools/streambench -t 20 https://devices.<tailnet>.ts.net/mac/
 //	go run ./tools/streambench -t 30 -loss 2 -jitter 15ms -down 8Mbps -rate-at 10s:3Mbps ...
+//	go run ./tools/streambench -t 30 -loss 2 -ltr ...   (losses handled like direct video, see ltr.go)
 //
 // What it reports: capture-to-delivery latency per frame (exact on the WebSocket
 // path, where frames carry capture timestamps; floor-relative on WebRTC, where the
@@ -128,6 +129,8 @@ func main() {
 		kfAt     = flag.String("kf-at", "", "e.g. 6s,14s — request a keyframe at these times")
 		jsonOut  = flag.Bool("json", false, "print only the JSON report")
 		rtcFirst = flag.Bool("rtc-first", false, "like the viewer: no WebSocket video while WebRTC connects")
+		ltrMode  = flag.Bool("ltr", false, "handle losses like the viewer's direct video, with LTR repairs (see ltr.go)")
+		layers   = flag.Bool("layers", false, "with -ltr: temporal layers too")
 		pionLog  = flag.String("pionlog", "", "comma-separated pion log scopes at debug level (e.g. ice,dtls)")
 	)
 	flag.Var(&maxbr, "maxbr", "max bitrate (e.g. 20Mbps)")
@@ -149,7 +152,7 @@ func main() {
 
 	run := &bench{
 		video: *video, maxbr: int64(maxbr), w: *w, fps: *fps, display: *display,
-		jsonOut: *jsonOut, holdWS: *rtcFirst, loss: *loss, delay: time.Duration(delay), jitter: time.Duration(jitter),
+		jsonOut: *jsonOut, holdWS: *rtcFirst, ltr: *ltrMode, layers: *layers, loss: *loss, delay: time.Duration(delay), jitter: time.Duration(jitter),
 		down: int64(down), up: int64(up), queue: *queue, page: page,
 	}
 	run.rateAt = rateAt
@@ -227,6 +230,10 @@ type bench struct {
 
 	pc      *webrtc.PeerConnection
 	inputDC *webrtc.DataChannel
+	moveDC  *webrtc.DataChannel
+
+	ltr, layers bool
+	lv          *ltrViewer
 	iceIP   net.IP
 
 	upImp, downImp *pathImpair
@@ -235,6 +242,9 @@ type bench struct {
 }
 
 func (b *bench) send(v any) {
+	if b.ws == nil {
+		return // not connected (a unit test)
+	}
 	j, _ := json.Marshal(v)
 	b.wsMu.Lock()
 	b.ws.Write(context.Background(), websocket.MessageText, j)
@@ -247,6 +257,14 @@ func (b *bench) sendInput(v any) {
 		b.inputDC.SendText(string(j))
 	} else {
 		b.send(v)
+	}
+}
+
+// sendMove sends on the unordered channel (acks): a lost one is simply not repeated.
+func (b *bench) sendMove(v any) {
+	if b.moveDC != nil && b.moveDC.ReadyState() == webrtc.DataChannelStateOpen {
+		j, _ := json.Marshal(v)
+		b.moveDC.SendText(string(j))
 	}
 }
 
@@ -308,7 +326,10 @@ func (b *bench) start(ctx context.Context) error {
 	b.startAt = time.Now()
 
 	b.send(map[string]any{"t": "start", "w": b.w, "h": b.w, "fps": b.fps, "maxbr": b.maxbr,
-		"localCursor": true, "display": b.display, "rtcFirst": b.holdWS && b.video == "rtc"})
+		"localCursor": true, "display": b.display, "rtcFirst": b.holdWS && b.video == "rtc", "ltr": b.ltr, "layers": b.ltr && b.layers})
+	if b.ltr {
+		b.lv = newLTRViewer(b)
+	}
 
 	if b.video == "rtc" {
 		if err := b.startRTC(); err != nil {
@@ -431,6 +452,12 @@ func (b *bench) startRTC() error {
 	}
 	mv.OnMessage(sping(mv))
 	in.OnOpen(func() { b.inputDC = in })
+	mv.OnOpen(func() {
+		b.moveDC = mv
+		if b.ltr {
+			b.sendInput(map[string]any{"t": "ltr", "on": true}) // like the viewer once direct video runs
+		}
+	})
 	in.OnMessage(func(m webrtc.DataChannelMessage) {
 		var ev map[string]any
 		if json.Unmarshal(m.Data, &ev) != nil {
@@ -505,6 +532,9 @@ func (b *bench) onRTP(p []byte) {
 		return
 	}
 	now := time.Now()
+	if b.lv != nil {
+		b.lv.onPacket(&pkt, now)
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.rtcFirst.IsZero() {
@@ -670,6 +700,9 @@ func (b *bench) finish() report {
 		b.rep.Floor = b.latWS[len(b.latWS)/4] // steady-state-ish (skips the startup burst)
 	}
 	b.rep.KFRecover = b.kfRecover
+	if b.lv != nil {
+		b.rep.Loss = b.lv.stats()
+	}
 	b.rep.NACKsent = b.nacks.Load()
 	b.rep.LossPct = b.seq.lossPct()
 	if len(b.rtts) > 0 {

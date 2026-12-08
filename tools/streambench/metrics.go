@@ -179,6 +179,7 @@ type report struct {
 	InputRTT   map[string]float64 `json:"input_rtt_ms,omitempty"`
 	KFRecover  []float64          `json:"kf_recovery_ms,omitempty"`
 	Blackout   *blackoutReport    `json:"blackout,omitempty"`
+	Loss       *lossStats         `json:"ltr,omitempty"` // -ltr: losses and their repairs
 	Series     []secStat          `json:"series"`
 }
 
