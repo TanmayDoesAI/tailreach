@@ -86,8 +86,16 @@ type rtcSession struct {
 	lastRTP uint32
 	started bool
 	lastKF  time.Time
-	kfBytes int  // size of the last keyframe: how long the next one will take to send
-	keySent bool // the connection's first keyframe has gone out
+	lastFix time.Time // last loss repair the viewer asked for (lost)
+	kfBytes int       // size of the last keyframe: how long the next one will take to send
+	keySent bool      // the connection's first keyframe has gone out
+
+	frameNo uint32    // frames sent, for the tag each carries (frametag.go)
+	refNo   uint32    // ...and how many of them other frames refer to
+	info    frameInfo // what the helper said about the next frame (type 5)
+	ltr     [256]ltrFrame
+	ltrAt   int
+	ltrOn   atomic.Bool // the viewer repairs losses itself (direct video + LTR): keyframe requests from its <video> are ignored
 
 	sendq   chan pacedFrame // frames waiting for the pacer (sendLoop)
 	backlog atomic.Int64    // bytes queued for the pacer and not yet sent
@@ -96,6 +104,9 @@ type rtcSession struct {
 // Keyframes are expensive; heavy loss can ask for one per packet. One per this long is the
 // least, and more apart on a slow link: see keyframeDue.
 const keyframeEvery = 300 * time.Millisecond
+
+// A viewer's loss repairs (LTR refreshes): at most one this often.
+const refreshEvery = 100 * time.Millisecond
 
 // Pacing: each frame's packets leave at paceFactor times the encoder's rate (never under
 // paceMin), after a first paceBurst bytes that go at once. A typical frame fits in the burst
@@ -110,6 +121,19 @@ const (
 	paceMin    = 12_000_000 // bit/s: a keyframe at a low rate still arrives within a few hundred ms
 	paceBurst  = 10 * 1200  // bytes: ten full packets
 )
+
+// frameInfo is the helper's note on a frame (type 5): its LTR token and flags.
+type frameInfo struct {
+	token uint64
+	flags byte
+	ok    bool
+}
+
+// ltrFrame maps a sent frame's RTP timestamp to its LTR token, for the viewer's acks.
+type ltrFrame struct {
+	ts    uint32
+	token uint64
+}
 
 type pacedFrame struct {
 	pkts    []*rtp.Packet
@@ -223,6 +247,10 @@ func (a *app) newRTC(offer string, hevc, sound bool, onKeyframe, onConnected, on
 				}
 				switch p.(type) {
 				case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
+					if s.ltrOn.Load() {
+						dlog("keyframe request from the viewer's <video> ignored: it repairs losses itself (LTR)")
+						continue
+					}
 					due := s.keyframeDue()
 					dlog("keyframe request from the viewer (%T), sent: %v", p, due)
 					if due {
@@ -343,6 +371,25 @@ func (s *rtcSession) writeFrame(msg []byte) error {
 			annexB = append(append(annexB, 0, 0, 0, 1), n...)
 		}
 	}
+	info := s.info
+	s.info = frameInfo{}
+	var flags byte
+	if info.ok {
+		flags = info.flags & (tagAck | tagRefresh | tagNoRef)
+		if flags&tagAck != 0 {
+			s.ltr[s.ltrAt%len(s.ltr)] = ltrFrame{ts, info.token}
+			s.ltrAt++
+		}
+	}
+	s.frameNo++
+	if key || flags&tagNoRef == 0 {
+		s.refNo++
+	}
+	var tid1 byte = 1
+	if s.hevc {
+		tid1 = hevcTid1(msg[10:])
+	}
+	annexB = append(append(annexB, 0, 0, 0, 1), frameTag(s.hevc, tid1, s.frameNo, s.refNo, flags)...)
 	annexB = appendAnnexB(annexB, msg[10:])
 	if key {
 		s.kfBytes = len(annexB)
@@ -362,6 +409,40 @@ func (s *rtcSession) writeFrame(msg []byte) error {
 	case <-s.done:
 	}
 	return nil
+}
+
+// setInfo keeps the helper's note on the frame that follows it ([5][u64 token][u8 flags]).
+func (s *rtcSession) setInfo(msg []byte) {
+	if len(msg) < 10 {
+		return
+	}
+	s.mu.Lock()
+	s.info = frameInfo{token: binary.BigEndian.Uint64(msg[1:9]), flags: msg[9], ok: true}
+	s.mu.Unlock()
+}
+
+// ltrToken is the LTR token of the frame sent with this RTP timestamp, if it had one.
+func (s *rtcSession) ltrToken(ts uint32) (uint64, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, f := range s.ltr {
+		if f.ts == ts && f.token != 0 {
+			return f.token, true
+		}
+	}
+	return 0, false
+}
+
+// refreshDue rate-limits loss repairs asked for by the viewer: an LTR refresh is small, but
+// a viewer that keeps losing frames shouldn't get one per frame.
+func (s *rtcSession) refreshDue() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if time.Since(s.lastFix) < refreshEvery {
+		return false
+	}
+	s.lastFix = time.Now()
+	return true
 }
 
 // keyframeDue says whether a keyframe asked for now (lost packets, a decoder reset) should be

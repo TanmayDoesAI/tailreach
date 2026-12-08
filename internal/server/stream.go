@@ -62,6 +62,7 @@ var allowedCmds = map[string]bool{
 // Mac's input, clipboard, files or displays. Everything else is dropped (deny by default).
 var viewOnlyCmds = map[string]bool{
 	"kf": true, "resend": true, "ping": true, "spong": true, "bye": true, "vstats": true, "dlog": true, "fack": true,
+	"lack": true, "lost": true, "ltr": true, // direct video's loss recovery (frametag.go)
 }
 
 // mayForward is forward's first check: may this viewer send command t at all?
@@ -202,6 +203,7 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 		holdWS     atomic.Bool  // the viewer is connecting WebRTC: no video on the WebSocket meanwhile
 		hevc       atomic.Bool  // the viewer asked for HEVC (it checked it can decode it)
 		sound      atomic.Bool  // the viewer turned sound on (WebRTC only)
+		ltrWanted  atomic.Bool  // the viewer asked for LTR loss recovery (direct video)
 		wsSent     atomic.Int64 // video bytes written to the WebSocket
 		wsAcked    atomic.Int64 // ...and acknowledged by the viewer (fack); -1 = it doesn't ack
 		scalePct   atomic.Int64 // capture size, % of what the viewer asked for (see ratectl/scale.go)
@@ -232,6 +234,12 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 		if typ == 1 {
 			cfg := buf
 			lastConfig.Store(&cfg)
+		}
+		if typ == 5 { // the next frame's LTR token and flags: only the WebRTC path uses them
+			if s := viaRTC(); s != nil {
+				s.setInfo(buf)
+			}
+			return
 		}
 		if typ == 4 { // sound: only ever over WebRTC, and only if the viewer asked
 			if s := viaRTC(); s != nil {
@@ -534,6 +542,28 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 			if b, ok := c["b"].(float64); ok {
 				wsAcked.Store(int64(b))
 			}
+		case t == "lack": // direct video decoded this frame: the encoder may refer to it (LTR)
+			if s := viaRTC(); s != nil {
+				if ts, ok := c["ts"].(float64); ok {
+					if tok, ok := s.ltrToken(uint32(ts)); ok {
+						toHelper(map[string]any{"t": "ltrack", "tok": tok})
+					}
+				}
+			}
+		case t == "lost": // direct video lost a frame for good: repair it
+			if s := viaRTC(); s != nil && s.refreshDue() {
+				if ltrWanted.Load() {
+					toHelper(map[string]any{"t": "ltrfix"}) // a small P-frame, from a frame it has
+				} else if s.keyframeDue() {
+					toHelper(map[string]any{"t": "kf"})
+				}
+			}
+		case t == "ltr": // direct video is (or no longer is) repairing losses itself
+			if s := viaRTC(); s != nil {
+				on, _ := c["on"].(bool)
+				s.ltrOn.Store(on && ltrWanted.Load())
+				dlog("viewer repairs losses itself: %v", s.ltrOn.Load())
+			}
 		case t == "bye": // the viewer is leaving (page hidden or closed): end now, not at a timeout
 			dlog("viewer said bye")
 			cancel()
@@ -671,6 +701,10 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 			if c["audio"] != true {
 				delete(c, "audio")
 			}
+			if c["ltr"] != true {
+				delete(c, "ltr")
+			}
+			ltrWanted.Store(c["ltr"] == true)
 			sound.Store(c["audio"] == true)
 			if mb, ok := c["maxbr"].(float64); ok && mb >= minBitrate {
 				maxBitrate.Store(min(int64(mb), 50_000_000))
