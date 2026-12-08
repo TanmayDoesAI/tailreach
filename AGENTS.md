@@ -32,6 +32,7 @@ Go server with embedded Tailscale (`tsnet`), a Swift capture/input helper (`maco
 | `internal/server/debug*.go` | `dlog` and the `debug` build tag (`make DEBUG=1`) |
 | `internal/server/vrec.go` | measurement mode: the viewer's own receive stats, logged on the Mac (switched on from the control socket) |
 | `internal/server/vdisplay*.go` | extended display: a virtual second monitor (private CGVirtualDisplay via `go-macos/virtualdisplay`), child process `tailreach vdisplay` owns it, idle auto-close; never the main display |
+| `internal/server/lan.go` | Wi-Fi mode (opt-in): HTTPS on the Mac's LAN addresses with a locally made certificate, device-password sign-in with its own limits, WebRTC over the LAN |
 | `internal/server/files.go` | files sent from the viewer, saved as new files in `~/Downloads` (write-only) |
 | `internal/server/vnchold.go` | keeps the phone's unlock connection to Screen Sharing open (idle) while anyone views, since macOS re-locks when it ends |
 | `internal/server/helper.go` | one warm `tailreach-capture` process shared across reconnects |
@@ -74,6 +75,7 @@ CGO_ENABLED=0 GOARCH=arm64 go vet ./... && CGO_ENABLED=0 GOARCH=arm64 go test ./
   - The one file exception is `files.go`: a viewer can add a new file to `~/Downloads` (never overwrite, read, list or open one), up to 4 GB.
 - **Clicks from absolute pointing (touch mode, mouse) carry their own `x`,`y`.** Moves travel on the unreliable `move` channel, so a click must not depend on the move before it having arrived.
 - **Every HTTP request passes `auth()` (tailnet owner via `WhoIs`).** On hub/standalone it also passes `requireSession` (device password trust plus session).
+  - **The one exception is Wi-Fi mode** (`lan.go`, off by default, on only via the control socket op `localWiFi` / `tailreach wifi on`, only with a device password, only on a Mac that signs people in itself). Its listener binds only private/link-local IPv4 addresses, drops other sources, strips `X-Tailreach-*` headers, and serves only the password page, the viewer, `/caps` and `/stream` (never `/websockify` or `/upload`). Its wrong-password limits are its own (per address and network-wide) and never touch the tailnet's. Its trust entries are `lan:`-prefixed, a separate cookie, and never satisfy `trusted()`; turning the password off or Wi-Fi mode off ends them. Keep every new route off this listener unless it is safe without a tailnet identity.
 - **Guests are invite-only and expiring.** `auth()` admits another login only while it has a running invite (`invites.go`), created on the Mac (`tailreach invite` / settings, over the control socket; never a network route). Redeeming the one-time code is the only invite-related thing reachable over the network.
   - A guest never uses the owner's device password, pairing codes or passkeys, and gets a session of their own (`session.guest`, at most 4 h, never past the invite). Owner and guest sessions never count for each other.
   - A guest reaches only the hub's own Mac: no proxying to other devices, no VNC (`/websockify`), no macOS account name, and can't take the stream from the owner.
@@ -99,7 +101,7 @@ CGO_ENABLED=0 GOARCH=arm64 go vet ./... && CGO_ENABLED=0 GOARCH=arm64 go test ./
 
 ## Known gaps
 
-1. Tests cover the stream rate control (`ratectl_test.go`), the bench proxy (`tools/streambench`), the invite store and guest sessions (`invites_test.go`, `guest_test.go`), the hub proxy's routing and header stripping (`hubproxy_test.go`) and the update check (`update_test.go`); nothing tests `WhoIs`-based auth or the hub end to end yet.
+1. Tests cover the stream rate control (`ratectl_test.go`), the bench proxy (`tools/streambench`), the invite store and guest sessions (`invites_test.go`, `guest_test.go`), the hub proxy's routing and header stripping (`hubproxy_test.go`), the update check (`update_test.go`), `WhoIs`-based auth, the hub header, device trust and password lockout against a fake tailnet (`security_e2e_test.go`, through `app.whoIs`), and Wi-Fi mode's guard and limits (`lan_test.go`). The hub isn't tested end to end over a real tailnet.
 
 ## Repo hygiene (the repo must be safe to make public at any time)
 

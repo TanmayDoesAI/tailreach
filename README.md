@@ -187,7 +187,7 @@ Invites end by themselves (24 hours unless you say `--hours`, at most 30 days). 
 
 Every request has to pass all of these layers:
 
-1. **Tailnet only.** Nothing listens on your LAN or the internet.
+1. **Tailnet only.** Nothing listens on your LAN or the internet, unless you turn on Wi-Fi mode (below, off by default).
 2. **Owner only.** Every connection is identified with Tailscale `WhoIs`. Only the Tailscale user who signed the device in gets through (`--allow` adds others), and tagged devices are rejected.
    - The one exception is a guest you invited from the Mac ([Letting someone else in](#letting-someone-else-in)): only their login, only until the invite ends, only this Mac, and only after entering a one-time code (5 wrong codes lock it for 10 minutes).
 3. **Device password (set on the Mac).** Each phone, tablet or computer enters it once, then is trusted for 30 days.
@@ -218,6 +218,16 @@ Every request has to pass all of these layers:
 **Permissions (first run on each Mac):** System Settings → Privacy & Security. Allow **Screen Recording** and **Accessibility** for `tailreach`.
 
 Tip: in the Tailscale admin console's access controls, you can also limit which of your devices may reach `tailreach`.
+
+## Wi-Fi mode (opt-in)
+
+For a phone or laptop on the same network that doesn't have Tailscale. Off by default; turn it on at the Mac with `tailreach wifi on` (it needs a device password: on Wi-Fi that password is the only key). `tailreach wifi` shows the address to open and the certificate's fingerprint.
+
+- **The browser warns once** about the certificate: tailreach made it on the Mac. Compare the fingerprint `tailreach wifi` prints if you like, then accept it.
+- **Sign in with the device password.** That browser is then trusted for 7 days; see or revoke it with the other trusted devices in settings.
+- **Only the screen:** no passkeys, guests, lock-screen unlock or file sending over Wi-Fi. Video goes straight over the local network.
+- **Only your network:** it listens only on the Mac's private (home or office) addresses and refuses anything else. 5 wrong passwords lock that address (15 minutes, doubling up to a day), and 20 from the whole network lock Wi-Fi sign-in for 15 minutes. None of this can lock you out over Tailscale.
+- `tailreach wifi off` ends it and every Wi-Fi session. Turning the device password off turns it off too. Don't use it on networks you don't trust (cafés, hotels).
 
 ## Lock screen, sleep and restarts
 
