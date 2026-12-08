@@ -280,7 +280,7 @@ func (h *captureHelper) read(stdout io.Reader) {
 
 // connPath says how this request reaches us: "direct", or through a relay.
 func (a *app) connPath(ctx context.Context, remoteAddr string) string {
-	who, err := a.lc.WhoIs(ctx, remoteAddr)
+	who, err := a.whoIs(ctx, remoteAddr)
 	if err != nil || who.Node == nil {
 		return ""
 	}

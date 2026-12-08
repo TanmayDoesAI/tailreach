@@ -854,8 +854,8 @@ func (a *app) viewerName(r *http.Request) string {
 		return v
 	}
 	name := "unknown device"
-	if a.lc != nil { // nil only in tests
-		if wi, err := a.lc.WhoIs(r.Context(), r.RemoteAddr); err == nil && wi.Node != nil {
+	if a.lc != nil || a.whoIsFn != nil { // neither only in tests
+		if wi, err := a.whoIs(r.Context(), r.RemoteAddr); err == nil && wi.Node != nil {
 			name = wi.Node.ComputedName
 		}
 	}

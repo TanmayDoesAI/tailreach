@@ -175,7 +175,7 @@ func (s *security) dropTrust(w http.ResponseWriter, r *http.Request) {
 // ---------- HTTP: entering the password ----------
 
 func (a *app) viewerNode(r *http.Request) string {
-	if who, err := a.lc.WhoIs(r.Context(), r.RemoteAddr); err == nil && who.Node != nil {
+	if who, err := a.whoIs(r.Context(), r.RemoteAddr); err == nil && who.Node != nil {
 		return string(who.Node.StableID)
 	}
 	return ""
@@ -471,7 +471,7 @@ func (a *app) control(req map[string]any) map[string]any {
 		cookies := sessionCookie + "=" + tok
 		// If a device password is on, also trust the tool's tailnet IP for 15 minutes.
 		if ip, _ := req["ip"].(string); ip != "" && s.required() {
-			if who, err := a.lc.WhoIs(context.Background(), net.JoinHostPort(ip, "1")); err == nil && who.Node != nil {
+			if who, err := a.whoIs(context.Background(), net.JoinHostPort(ip, "1")); err == nil && who.Node != nil {
 				tt := base64.RawURLEncoding.EncodeToString(randBytes(32))
 				s.mu.Lock()
 				s.trust = append(s.trust, trustEntry{ID: tokenHash(tt), Node: string(who.Node.StableID), Device: "test tool", Created: now, Expires: now.Add(15 * time.Minute)})

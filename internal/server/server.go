@@ -25,6 +25,7 @@ import (
 
 	"github.com/coder/websocket"
 	"tailscale.com/client/local"
+	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/tsnet"
 )
 
@@ -51,7 +52,8 @@ type app struct {
 	devices   map[string]*device // hub only, keyed by device name
 	nodePins  map[string]string  // hub only: device name → the Tailscale node it was first seen on
 	pinWarned map[string]bool
-	nodeAt    func(ctx context.Context, ip string) string // tests stand in for Tailscale WhoIs
+	nodeAt    func(ctx context.Context, ip string) string                            // tests stand in for Tailscale WhoIs
+	whoIsFn   func(ctx context.Context, addr string) (*apitype.WhoIsResponse, error) // tests stand in for Tailscale here too
 
 	vncMu    sync.Mutex
 	vncAt    time.Time
@@ -147,13 +149,21 @@ func (a *app) gate(next http.Handler) http.Handler {
 	})
 }
 
+// whoIs asks Tailscale who is at addr (ip:port): every identity check goes through here.
+func (a *app) whoIs(ctx context.Context, addr string) (*apitype.WhoIsResponse, error) {
+	if a.whoIsFn != nil {
+		return a.whoIsFn(ctx, addr)
+	}
+	return a.lc.WhoIs(ctx, addr)
+}
+
 // fromHub reports whether the request comes from this device's hub. The first time
 // the hub connects, its stable node ID is pinned; after that only that exact node counts.
 func (a *app) fromHub(r *http.Request) bool {
 	if a.opt.via == "" {
 		return false
 	}
-	who, err := a.lc.WhoIs(r.Context(), r.RemoteAddr)
+	who, err := a.whoIs(r.Context(), r.RemoteAddr)
 	if err != nil || who.Node == nil {
 		return false
 	}
@@ -264,7 +274,7 @@ func (a *app) serveFile(name string) http.HandlerFunc {
 // no password to leak; the Mac's own login is still required for the screen.
 func (a *app) auth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		who, err := a.lc.WhoIs(r.Context(), r.RemoteAddr)
+		who, err := a.whoIs(r.Context(), r.RemoteAddr)
 		if err != nil || who.Node == nil || who.UserProfile == nil {
 			dlog("denied %s from %s: not identified on the tailnet (%v)", r.URL.Path, r.RemoteAddr, err)
 			http.Error(w, "forbidden", http.StatusForbidden)
@@ -577,7 +587,7 @@ func (a *app) nodeAtIP(ctx context.Context, ip string) string {
 	if a.nodeAt != nil {
 		return a.nodeAt(ctx, ip)
 	}
-	who, err := a.lc.WhoIs(ctx, net.JoinHostPort(ip, "80"))
+	who, err := a.whoIs(ctx, net.JoinHostPort(ip, "80"))
 	if err != nil || who.Node == nil {
 		return ""
 	}

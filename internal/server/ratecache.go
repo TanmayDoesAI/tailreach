@@ -56,7 +56,7 @@ func (a *app) rateKey(ctx context.Context, viewer, remoteAddr string) string {
 	if a.lc == nil {
 		return ""
 	}
-	who, err := a.lc.WhoIs(ctx, remoteAddr)
+	who, err := a.whoIs(ctx, remoteAddr)
 	if err != nil || who.Node == nil {
 		return ""
 	}
