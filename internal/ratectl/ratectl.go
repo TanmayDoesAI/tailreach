@@ -39,6 +39,17 @@ type Sample struct {
 	QueueMs int64   // standing queue on the path, ms (-1 = no probe reading)
 	Loss    float64 // fraction lost, 0..1
 	SentBps int64   // what went out in the last second
+	RTTMs   int64   // the path's base round trip, ms (0 = not known): a far-away Mac
+	// (a Mac mini across the country) sees each change's effect a round trip later, so
+	// the controller waits at least that long before judging it.
+}
+
+// waits stretches the controller's timings for a long round trip. Up to ~150 ms they are
+// as tuned on 5G; beyond it a cut needs a round trip to show in the queue, and a probe up
+// a few, before the next decision can see what it did.
+func waits(rttMs int64) (cut, recover, probe time.Duration) {
+	rtt := time.Duration(max(0, rttMs)) * time.Millisecond
+	return max(cutEvery, rtt+150*time.Millisecond), max(recoverAfter, 2*rtt), max(probeEvery, 4*rtt)
 }
 
 const (
@@ -73,6 +84,7 @@ func (c *Controller) Step(s Sample) int64 {
 	}
 	// A queue that grew this much in one sample means the capacity just fell a long way
 	// (5G handover, a dip): it will be deep by the next sample. Act now.
+	cutWait, recoverWait, probeWait := waits(s.RTTMs)
 	jumped := c.lastQ >= 0 && s.QueueMs-c.lastQ > queueJump
 	c.lastQ = s.QueueMs
 	congested := s.QueueMs > queueCongested || s.Loss > lossCongested
@@ -85,7 +97,7 @@ func (c *Controller) Step(s Sample) int64 {
 		// Follow-up cuts only while the queue is still growing: one that is
 		// draining after the last cut needs no second cut.
 		draining := !news && s.Now.Sub(c.lastCut) < time.Second && s.QueueMs <= c.cutQ && s.Loss <= lossCongested
-		if s.Now.Sub(c.lastCut) >= cutEvery && !draining {
+		if s.Now.Sub(c.lastCut) >= cutWait && !draining {
 			if news {
 				c.CutAt = c.rate
 				if c.rate*10 >= c.Good*9 {
@@ -129,12 +141,12 @@ func (c *Controller) Step(s Sample) int64 {
 	}
 
 	switch {
-	case c.rate < c.Good && clean >= recoverAfter && s.Now.Sub(c.lastUp) >= recoverEvery:
+	case c.rate < c.Good && clean >= recoverWait && s.Now.Sub(c.lastUp) >= recoverEvery:
 		// A dip has cleared: straight back toward the rate that held before it.
 		c.jumpFrom = c.rate
 		c.rate = min(c.Good, c.rate*2)
 		c.lastUp, c.lastJump = s.Now, s.Now
-	case c.rate >= c.Good && clean >= probeAfter && s.Now.Sub(c.lastUp) >= probeEvery && s.QueueMs >= 0:
+	case c.rate >= c.Good && clean >= probeAfter && s.Now.Sub(c.lastUp) >= probeWait && s.QueueMs >= 0:
 		ceiling := min(c.Max, max(int64(probeFloor), c.verified*probeHeadroom))
 		next := c.rate * 12 / 10
 		if c.CutAt > 0 {
@@ -210,6 +222,11 @@ func (f *RTTFloor) min(now time.Time, span time.Duration) int64 {
 		}
 	}
 	return m
+}
+
+// Base is the path's lowest round trip in the floor window, ms (0 with no samples).
+func (f *RTTFloor) Base(now time.Time) int64 {
+	return max(0, f.min(now, floorWindow))
 }
 
 // queue is the standing queue in ms, or -1 with no recent sample.

@@ -71,6 +71,7 @@ type rtcSession struct {
 	done      chan struct{}
 
 	rateBps atomic.Int64 // encoder target, for the retransmit budget (nacklimit.go)
+	baseRTT atomic.Int64 // the path's lowest recent probe round trip, ms (0 = none yet)
 	rrLoss  atomic.Int64 // per-mille lost, from the viewer's receiver reports
 	rrAt    atomic.Int64 // unix ms of the last report
 
@@ -220,8 +221,8 @@ func (a *app) newRTC(lanIP, offer string, hevc, sound bool, onKeyframe, onConnec
 	// arrival times are used, as a second queue reading (twcc.go).
 	// Pacing is our own (sendLoop): pion's pacer only comes with its congestion control.
 	reg := &interceptor.Registry{}
-	reg.Add(twccRecorderFactory{s})                                                  // innermost of the senders: sees the transport-cc numbers added below
-	reg.Add(ratectl.NackLimiterFactory{RateBps: &s.rateBps, Droppable: s.droppable}) // ahead of the NACK responder: trims its work
+	reg.Add(twccRecorderFactory{s})                                                                     // innermost of the senders: sees the transport-cc numbers added below
+	reg.Add(ratectl.NackLimiterFactory{RateBps: &s.rateBps, RTTMs: &s.baseRTT, Droppable: s.droppable}) // ahead of the NACK responder: trims its work
 	if err := webrtc.ConfigureNack(m, reg); err != nil {
 		return nil, "", err
 	}
@@ -639,6 +640,7 @@ func (s *rtcSession) pong(at float64) {
 	}
 	s.probeMu.Lock()
 	s.floor.Add(now, rtt)
+	s.baseRTT.Store(s.floor.Base(now))
 	s.lastPong = now
 	s.probeMu.Unlock()
 }

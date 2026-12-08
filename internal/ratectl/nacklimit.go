@@ -14,7 +14,9 @@ import (
 // every lost packet again every 100 ms, each resend competes with new video for the
 // same thin link, more is lost, and the link stays saturated after the dip has ended
 // (measured: ~3000 resends a second against 50 packets of video). So:
-//   - each packet is resent at most twice, and not again within one round trip;
+//   - each packet is resent at most twice, and not again within one round trip (the
+//     measured one when known: on a far-away Mac a fixed spacing would send the second
+//     copy before the first could have arrived);
 //   - resends overall stay under a share of the video rate;
 //   - packets of frames nothing refers to (temporal layers) aren't resent at all when the
 //     receiver copes with losing them (Droppable): a late copy is no use to anyone.
@@ -24,6 +26,7 @@ import (
 type nackLimiter struct {
 	interceptor.NoOp
 	rateBps *atomic.Int64 // the encoder's current target, for the resend budget
+	rttMs   *atomic.Int64 // the path's base round trip, ms (0 = not known yet)
 	drop    func(seq uint16) bool
 
 	mu     sync.Mutex
@@ -48,12 +51,15 @@ const (
 
 type NackLimiterFactory struct {
 	RateBps *atomic.Int64
+	// RTTMs, if set, is the path's base round trip in ms: resends of one packet are spaced
+	// at least that far apart.
+	RTTMs *atomic.Int64
 	// Droppable, if set, says a packet needn't be resent (its frame is one nothing refers to).
 	Droppable func(seq uint16) bool
 }
 
 func (f NackLimiterFactory) NewInterceptor(string) (interceptor.Interceptor, error) {
-	return &nackLimiter{rateBps: f.RateBps, drop: f.Droppable, sent: map[uint16]nackRec{}}, nil
+	return &nackLimiter{rateBps: f.RateBps, rttMs: f.RTTMs, drop: f.Droppable, sent: map[uint16]nackRec{}}, nil
 }
 
 func (l *nackLimiter) BindRTCPReader(r interceptor.RTCPReader) interceptor.RTCPReader {
@@ -94,6 +100,10 @@ func (l *nackLimiter) trim(nk *rtcp.TransportLayerNack, now time.Time) {
 			delete(l.sent, seq)
 		}
 	}
+	spacing := nackSpacing
+	if l.rttMs != nil {
+		spacing = NackSpacing(l.rttMs.Load())
+	}
 	var keep []uint16
 	for _, pair := range nk.Nacks {
 		pair.Range(func(seq uint16) bool {
@@ -101,7 +111,7 @@ func (l *nackLimiter) trim(nk *rtcp.TransportLayerNack, now time.Time) {
 				return true
 			}
 			r := l.sent[seq]
-			if r.n >= nackMaxResends || now.Sub(r.last) < nackSpacing || l.tokens < 1 {
+			if r.n >= nackMaxResends || now.Sub(r.last) < spacing || l.tokens < 1 {
 				return true
 			}
 			l.tokens--
@@ -111,4 +121,10 @@ func (l *nackLimiter) trim(nk *rtcp.TransportLayerNack, now time.Time) {
 		})
 	}
 	nk.Nacks = rtcp.NackPairsFromSequenceNumbers(keep)
+}
+
+// NackSpacing is how long a packet that was resent waits before it can be resent again:
+// a round trip and a bit (the first copy may still be on its way), at least nackSpacing.
+func NackSpacing(rttMs int64) time.Duration {
+	return max(nackSpacing, time.Duration(rttMs)*time.Millisecond*6/5)
 }

@@ -320,3 +320,30 @@ func TestRateStaleLoss(t *testing.T) {
 		t.Errorf("loss with a deep queue didn't cut: %d after %d", r, cut)
 	}
 }
+
+// A far-away Mac (250 ms round trip): cuts, recoveries and probes wait for a round trip's
+// worth of feedback, and a nearby one keeps the 5G timings.
+func TestWaitsFollowRTT(t *testing.T) {
+	cut, rec, probe := waits(30)
+	if cut != cutEvery || rec != recoverAfter || probe != probeEvery {
+		t.Errorf("nearby: %v %v %v", cut, rec, probe)
+	}
+	cut, rec, probe = waits(250)
+	if cut != 400*time.Millisecond || rec != 600*time.Millisecond || probe != time.Second {
+		t.Errorf("250 ms: %v %v %v", cut, rec, probe)
+	}
+	cut, rec, probe = waits(400)
+	if cut != 550*time.Millisecond || rec != 800*time.Millisecond || probe != 1600*time.Millisecond {
+		t.Errorf("400 ms: %v %v %v", cut, rec, probe)
+	}
+	now := time.Unix(1000, 0)
+	c := New(500_000, 20_000_000, 8_000_000)
+	c.Step(Sample{Now: now, QueueMs: 200, RTTMs: 400})
+	r := c.Step(Sample{Now: now.Add(450 * time.Millisecond), QueueMs: 250, RTTMs: 400})
+	if r != 8_000_000*75/100 {
+		t.Errorf("cut again before the first could show: %d", r)
+	}
+	if NackSpacing(0) != nackSpacing || NackSpacing(250) != 300*time.Millisecond {
+		t.Errorf("nack spacing %v %v", NackSpacing(0), NackSpacing(250))
+	}
+}
