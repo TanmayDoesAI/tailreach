@@ -198,7 +198,7 @@ function sendStart() {
   const side = Math.min(p.maxSide, Math.round(Math.max(screen.width, screen.height) * devicePixelRatio));
   // rtcFirst: no WebSocket video while WebRTC connects. Over a relay (just after a
   // network switch) it would run seconds behind; the last frame waits instead.
-  send({ t: 'start', w: side, h: side, fps: extShown() ? settings.extHz : +settings.fps, maxbr: p.maxbr, localCursor: true, display: settings.display, rtcFirst: rtcWanted(), codec: hevc ? 'hevc' : 'h264', audio: settings.audio && rtcWanted() });
+  send({ t: 'start', w: side, h: side, fps: extShown() ? settings.extHz : +settings.fps, maxbr: p.maxbr, localCursor: true, display: settings.display, rtcFirst: rtcWanted(), codec: hevc ? 'hevc' : 'h264', audio: settings.audio && rtcWanted(), ltr: ltrWanted() });
 }
 
 // Another device has the Mac. Ask, instead of kicking it (which makes the two fight).
@@ -284,13 +284,13 @@ function stoppedOnMac(reason) {
 // Pointer positions take the channel that never resends (the next one supersedes it);
 // everything that must arrive, in order, takes the reliable one. Big or control
 // messages (start, clipboard, WebRTC setup) stay on the WebSocket.
-const OVER_RTC = new Set(['rel', 'btn', 'click', 'scroll', 'key', 'text', 'media', 'ping']);
+const OVER_RTC = new Set(['rel', 'btn', 'click', 'scroll', 'key', 'text', 'media', 'ping', 'lost', 'ltr']);
 // A view-only guest sends only what keeps the stream going (the Mac enforces the same).
-const VIEW_ONLY_SENDS = new Set(['start', 'kf', 'resend', 'ping', 'spong', 'bye', 'vstats', 'dlog', 'rtc-offer', 'rtc-off', 'fack']);
+const VIEW_ONLY_SENDS = new Set(['start', 'kf', 'resend', 'ping', 'spong', 'bye', 'vstats', 'dlog', 'rtc-offer', 'rtc-off', 'fack', 'lack', 'lost', 'ltr']);
 function send(obj) {
   if ((caps.viewOnly || watching) && !VIEW_ONLY_SENDS.has(obj.t)) return;
   if (watching && (obj.t === 'start' || obj.t.startsWith('rtc'))) return;   // the picture is someone else's stream
-  const dc = obj.t === 'abs' ? moveDC : OVER_RTC.has(obj.t) ? inputDC : null;
+  const dc = obj.t === 'abs' || obj.t === 'lack' ? moveDC : OVER_RTC.has(obj.t) ? inputDC : null;
   // While WebRTC is reconnecting (pc 'disconnected'), the WebSocket may still get through.
   if (dc?.readyState === 'open' && pc?.connectionState === 'connected') { dc.send(JSON.stringify(obj)); return; }
   if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
@@ -589,8 +589,111 @@ function directWorkerReady() {
 // recovery), and every other browser keeps its decoder.
 const freshDecoderPerKey = /Firefox\//.test(navigator.userAgent);
 
-function directFeed({ data, key, ts }) {
+// ---- losses, on the direct path ----
+// Each frame carries a tag from the Mac (frametag.go): its number, how many reference frames
+// have been sent, and flags. A gap that included a reference frame breaks every frame after it
+// until a repair: a keyframe, or with LTR a small P-frame that refers only to a frame this
+// decoder acknowledged having. Frames can reach us out of order while a resend is on its
+// way, so a gap waits a moment for the missing frame before it counts as a loss.
+const TAG_ACK = 1, TAG_REFRESH = 2, TAG_NOREF = 4;
+const TAG_UUID = 'tailreach-frame1';
+const GAP_WAIT = 100;   // ms to wait for a missing frame
+let tagLast = null;     // { n, r } of the last frame fed to the decoder
+let tagHeld = [];       // frames after a gap, waiting for it to fill
+let tagGapTimer = 0;
+let tagLost = false, tagLostAsked = -Infinity;
+const tagAcks = new Map();   // decoder timestamp → RTP timestamp, for frames to acknowledge once decoded
+
+// LTR loss recovery: opt-in for now (?ltr=1), and only where we decode frames ourselves.
+function ltrWanted() { return !!directCfg && !!directHow() && new URLSearchParams(location.search).has('ltr'); }
+
+// readTag finds our SEI message among the NAL units before the first slice.
+function readTag(buf) {
+  const b = new Uint8Array(buf);
+  for (let i = 0; i + 4 < b.length;) {
+    // next start code (3 or 4 bytes)
+    if (!(b[i] === 0 && b[i + 1] === 0 && (b[i + 2] === 1 || (b[i + 2] === 0 && b[i + 3] === 1)))) { i++; continue; }
+    const at = i + (b[i + 2] === 1 ? 3 : 4);
+    const h264 = b[at] & 0x1f, h265 = (b[at] >> 1) & 0x3f;
+    const isSei = hevc ? h265 === 39 : h264 === 6;
+    if (!isSei) {
+      if (hevc ? h265 < 32 : h264 >= 1 && h264 <= 5) return null;   // a slice: no tag before it
+      i = at; continue;
+    }
+    const rbsp = [];
+    for (let j = at + (hevc ? 2 : 1), z = 0; j < b.length && rbsp.length < 28; j++) {
+      if (z >= 2 && b[j] === 3) { z = 0; continue; }
+      rbsp.push(b[j]);
+      z = b[j] === 0 ? z + 1 : 0;
+    }
+    if (rbsp[0] === 5 && rbsp[1] === 25 && String.fromCharCode(...rbsp.slice(2, 18)) === TAG_UUID) {
+      const u32 = (k) => ((rbsp[k] << 24) | (rbsp[k + 1] << 16) | (rbsp[k + 2] << 8) | rbsp[k + 3]) >>> 0;
+      return { n: u32(18), r: u32(22), flags: rbsp[26] };
+    }
+    i = at;
+  }
+  return null;
+}
+
+function tagReset() {
+  tagLast = null; tagHeld = []; tagLost = false;
+  clearTimeout(tagGapTimer); tagGapTimer = 0;
+}
+
+// Can f be decoded right after the last frame fed? Yes if nothing is missing in between, or
+// only frames nothing refers to, or it doesn't depend on what's missing (keyframe, repair).
+function tagFits(f) {
+  if (f.key || f.tag.flags & TAG_REFRESH || !tagLast) return true;
+  const refsBefore = f.tag.r - (f.tag.flags & TAG_NOREF ? 0 : 1);
+  return f.tag.n === tagLast.n + 1 || refsBefore === tagLast.r;
+}
+
+function directFeed(f) {
   if (!directCfg) return;
+  f.tag = readTag(f.data);
+  if (!f.tag) return directDecode(f);   // an older Mac: no tags, no loss handling
+  if (f.key) tagReset();
+  if (tagLost) {
+    if (!(f.tag.flags & TAG_REFRESH)) return askRepair();   // nothing decodable until the repair arrives
+    tagLost = false;
+    dlog('loss repaired by', f.key ? 'a keyframe' : 'an LTR refresh');
+  }
+  if (tagLast && f.tag.n <= tagLast.n) return;   // a late copy of one already passed
+  tagHeld.push(f);
+  tagHeld.sort((a, b) => a.tag.n - b.tag.n);
+  while (tagHeld.length && tagFits(tagHeld[0])) tagFeed(tagHeld.shift());
+  if (!tagHeld.length) { clearTimeout(tagGapTimer); tagGapTimer = 0; return; }
+  if (!tagGapTimer) tagGapTimer = setTimeout(tagGapExpired, GAP_WAIT);
+}
+
+// The missing frame didn't come: a loss. Whatever is held after it can't be decoded.
+function tagGapExpired() {
+  tagGapTimer = 0;
+  if (!tagHeld.length) return;
+  dlog('frame lost after', tagLast?.n, '; held', tagHeld.length);
+  tagHeld = [];
+  tagLost = true;
+  tagLostAsked = -Infinity;   // ask at once
+  askRepair();
+}
+
+function askRepair() {
+  const now = performance.now();
+  if (now - tagLostAsked < 300) return;   // the repair is on its way (or this ask was lost: ask again)
+  tagLostAsked = now;
+  send({ t: 'lost' });
+}
+
+function tagFeed(f) {
+  tagLast = { n: f.tag.n, r: f.tag.r };
+  if (f.tag.flags & TAG_ACK) {
+    tagAcks.set(Math.round(f.ts / 0.09), f.ts);
+    if (tagAcks.size > 120) tagAcks.delete(tagAcks.keys().next().value);
+  }
+  directDecode(f);
+}
+
+function directDecode({ data, key, ts }) {
   if (key && directDec && freshDecoderPerKey) {
     try { directDec.close(); } catch {}
     directDec = null;
@@ -604,7 +707,7 @@ function directFeed({ data, key, ts }) {
   }
   if (directKey && !key) return;
   // A device that can't keep up skips ahead instead of falling behind.
-  if (directDec.decodeQueueSize > 3 && !key) { directKey = true; send({ t: 'kf' }); return; }
+  if (directDec.decodeQueueSize > 3 && !key) { directKey = true; tagReset(); send({ t: 'kf' }); return; }
   directKey = false;
   directDec.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: Math.round(ts / 0.09), data }));
   directFed++;
@@ -620,12 +723,17 @@ setInterval(() => {
 function directFrame(frame) {
   directFed = 0;
   directLastOut = performance.now();
+  const rtpTs = tagAcks.get(frame.timestamp);
+  if (rtpTs !== undefined) { tagAcks.delete(frame.timestamp); send({ t: 'lack', ts: rtpTs }); }
   if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
     canvas.width = frame.displayWidth;
     canvas.height = frame.displayHeight;
     layout();
   }
-  if (!directOn) { directOn = true; document.body.classList.add('direct'); markDirect(); }
+  if (!directOn) {
+    directOn = true; document.body.classList.add('direct'); markDirect();
+    if (ltrWanted()) send({ t: 'ltr', on: true });   // the Mac may now ignore the <video>'s keyframe requests
+  }
   // Drawn the moment it's decoded, not at the next animation frame: the canvas is
   // desynchronized, so it reaches the screen without waiting for the page's own refresh.
   pendingFrame?.close();
@@ -639,6 +747,7 @@ function directFailed(err) {
   directDec = null;
   directFed = 0;
   directKey = true;
+  tagReset();
   const now = performance.now();
   directErrors = directErrors.filter((t) => now - t < 10000).concat(now);
   if (directErrors.length >= 3) return directGiveUp('decoder keeps failing');   // the <video> carries on by itself
@@ -654,6 +763,7 @@ function directGiveUp(why) {
   directOn = false;
   document.body.classList.remove('direct');
   markDirect();
+  send({ t: 'ltr', on: false });   // the <video> recovers by itself again: keyframe requests count
 }
 
 function markDirect() {
@@ -668,6 +778,7 @@ function stopDirect() {
   directDec = directWorker = null;
   directKey = true;
   directOn = false;
+  tagReset();
   document.body.classList.remove('direct');
 }
 
