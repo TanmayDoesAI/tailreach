@@ -211,7 +211,8 @@ function sendStart() {
   const side = Math.min(p.maxSide, Math.round(Math.max(screen.width, screen.height) * devicePixelRatio));
   // rtcFirst: no WebSocket video while WebRTC connects. Over a relay (just after a
   // network switch) it would run seconds behind; the last frame waits instead.
-  send({ t: 'start', w: side, h: side, fps: extShown() ? settings.extHz : +settings.fps, maxbr: p.maxbr, localCursor: true, display: settings.display, rtcFirst: rtcWanted(), codec: hevc ? 'hevc' : 'h264', audio: settings.audio && rtcWanted(), ltr: ltrWanted(), layers: ltrWanted() && new URLSearchParams(location.search).has('layers'), tiles: tilesWanted() });
+  // cw x ch: this screen, for a Mac with no display of its own, which makes one this size.
+  send({ t: 'start', w: side, h: side, cw: screen.width, ch: screen.height, fps: extShown() ? settings.extHz : +settings.fps, maxbr: p.maxbr, localCursor: true, display: settings.display, rtcFirst: rtcWanted(), codec: hevc ? 'hevc' : 'h264', audio: settings.audio && rtcWanted(), ltr: ltrWanted(), layers: ltrWanted() && new URLSearchParams(location.search).has('layers'), tiles: tilesWanted() });
 }
 
 // Another device has the Mac. Ask, instead of kicking it (which makes the two fight).

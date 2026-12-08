@@ -804,7 +804,14 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 				secondReady.Store(true)
 			} else {
 				delete(c, "only")
+				// A Mac with no display of its own (a Mac mini with no monitor) gets one
+				// sized to this viewer's screen first (headless.go).
+				cw, _ := c["cw"].(float64)
+				ch, _ := c["ch"].(float64)
+				ensureHeadless(cw, ch)
 			}
+			delete(c, "cw")
+			delete(c, "ch")
 			if d, _ := c["display"].(float64); d > 0 {
 				if hz, ok := extendedByID(uint32(d)); ok {
 					c["fps"] = hz // the display's own rate, whatever the viewer asked
