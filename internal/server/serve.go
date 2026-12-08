@@ -39,6 +39,7 @@ type options struct {
 	via           string
 	verbose       bool
 	noUpdateCheck bool
+	tsPort        uint
 }
 
 // Serve runs tailreach with the given command-line flags until it fails.
@@ -57,6 +58,7 @@ func Serve(args []string) error {
 	fs.StringVar(&o.via, "via", "devices", "devices: only accept connections through this hub (\"\" = standalone, with its own Face ID login)")
 	fs.BoolVar(&o.verbose, "v", false, "verbose Tailscale logs")
 	fs.BoolVar(&o.noUpdateCheck, "no-update-check", false, "never ask GitHub whether a newer tailreach is out (the only request besides Tailscale's)")
+	fs.UintVar(&o.tsPort, "ts-port", 0, "fixed UDP port for Tailscale's direct connections (default: a new one each start). Set it on a Mac behind a firewall you control, e.g. a Mac mini in a data center, and allow that UDP port in: otherwise far-away viewers may go through Tailscale's relays (slower, TCP)")
 	fs.Usage = usage
 	fs.Parse(args)
 	go keepLogSmall(filepath.Join(o.stateDir, "tailreach.log"))
@@ -87,6 +89,10 @@ func run(o options) error {
 		Logf:     func(string, ...any) {},
 		UserLogf: func(format string, args ...any) {}, // the login URL is printed by watchLogin instead
 	}
+	if o.tsPort > 65535 {
+		return fmt.Errorf("--ts-port %d: not a port", o.tsPort)
+	}
+	srv.Port = uint16(o.tsPort)
 	if o.verbose {
 		srv.Logf = log.Printf
 	}
