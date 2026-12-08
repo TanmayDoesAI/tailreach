@@ -23,7 +23,8 @@
 //             backed up. Also only from tailreach's rate control.
 //             With "ltr" in "start" (long-term references): {"t":"ltrack","tok":N} says the
 //             viewer has frame N; {"t":"ltrfix"} repairs a loss with a P-frame that refers to
-//             an acknowledged frame (a keyframe if none is).
+//             an acknowledged frame (a keyframe if none is). "layers" in "start": temporal
+//             layers, every other frame one that nothing refers to.
 import AppKit
 import ApplicationServices
 import AVFoundation
@@ -117,6 +118,7 @@ final class Encoder {
     var fps = 60
     var hevc = false // HEVC: sharper text at the same bitrate, for viewers that can decode it
     var ltr = false  // long-term references: a loss is repaired with a small P-frame, not a keyframe
+    var layers = false // temporal layers: every other frame is one nothing refers to, so losing it costs nothing
     var refreshNext = false            // the next frame repairs a loss (ltrfix)
     private var acked: [NSNumber] = [] // LTR tokens the viewer has, for the next frame
 
@@ -143,6 +145,7 @@ final class Encoder {
         set(s, kVTCompressionPropertyKey_ExpectedFrameRate, fps as CFNumber)
         set(s, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, 30 as CFNumber)
         if ltr { set(s, kVTCompressionPropertyKey_EnableLTR, kCFBooleanTrue) }
+        if layers { set(s, kVTCompressionPropertyKey_BaseLayerFrameRateFraction, 0.5 as CFNumber) }
         VTCompressionSessionPrepareToEncodeFrames(s)
         session = s
         lastConfig = nil
@@ -383,7 +386,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var timer: DispatchSourceTimer?
     private var params: [Int] = []
     private var startedEvent: [String: Any] = [:]
-    private var wanted: (Int, Int, Int, Bool, CGDirectDisplayID, Bool, Bool, Bool)? // what the viewer asked for, for automatic retries
+    private var wanted: (Int, Int, Int, Bool, CGDirectDisplayID, Bool, Bool, Bool, Bool)? // what the viewer asked for, for automatic retries
     private var streamCfg: SCStreamConfiguration?
     private var fullW = 0, fullH = 0 // the size the viewer asked for: scale never goes above it
     private var scale = 1.0
@@ -420,17 +423,17 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         log("capture interrupted (\(why)); retry \(retries) in \(delay)s")
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
             guard viewing else { return }
-            Task { self.stream = nil; self.params = []; await self.start(maxW: w.0, maxH: w.1, fps: w.2, cursor: w.3, display: w.4, hevc: w.5, sound: w.6, ltr: w.7, scale: self.scale) }
+            Task { self.stream = nil; self.params = []; await self.start(maxW: w.0, maxH: w.1, fps: w.2, cursor: w.3, display: w.4, hevc: w.5, sound: w.6, ltr: w.7, layers: w.8, scale: self.scale) }
         }
     }
 
     /// display 0 means the main display. One that's gone (unplugged) falls back to it too.
-    func start(maxW: Int, maxH: Int, fps: Int, cursor: Bool, display: CGDirectDisplayID, hevc: Bool, sound: Bool, ltr: Bool, scale: Double) async {
+    func start(maxW: Int, maxH: Int, fps: Int, cursor: Bool, display: CGDirectDisplayID, hevc: Bool, sound: Bool, ltr: Bool, layers: Bool, scale: Double) async {
         // Same settings and still running (a viewer coming back): just send a fresh keyframe.
-        wanted = (maxW, maxH, fps, cursor, display, hevc, sound, ltr)
+        wanted = (maxW, maxH, fps, cursor, display, hevc, sound, ltr, layers)
         self.scale = scale
         q.sync { holdUntil = 0 } // a new viewer: whatever held the last one's path is gone
-        let p = [maxW, maxH, fps, cursor ? 1 : 0, Int(display), hevc ? 1 : 0, sound ? 1 : 0, ltr ? 1 : 0]
+        let p = [maxW, maxH, fps, cursor ? 1 : 0, Int(display), hevc ? 1 : 0, sound ? 1 : 0, ltr ? 1 : 0, layers ? 1 : 0]
         if stream != nil, p == params {
             dlog("start: same settings, still capturing: fresh keyframe only")
             await applyScale()
@@ -488,6 +491,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                 enc.fps = fps
                 enc.hevc = hevc
                 enc.ltr = ltr
+                enc.layers = layers
                 enc.setup(width: w, height: h)
                 lastPB = nil
             }
@@ -955,6 +959,7 @@ func handle(_ c: [String: Any]) {
             await capture.start(maxW: max(320, w), maxH: max(240, h), fps: (10...120).contains(fps) ? fps : 60,
                                 cursor: !localCursor, display: display, hevc: c["codec"] as? String == "hevc",
                                 sound: c["audio"] as? Bool ?? false, ltr: c["ltr"] as? Bool ?? false,
+                                layers: c["layers"] as? Bool ?? false,
                                 scale: scaleFactor(num(c["scale"])))
         }
     case "watchers": // sent by tailreach only (never forwarded from a viewer): how many watch alongside
