@@ -358,14 +358,20 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 		}()
 		sc := ratectl.NewScaler()
 		var cur *rtcSession
-		var sent [4]int64 // sentTotal at each of the last four ticks
-		var rrSeen int64  // the receiver report last taken into account
-		holding := false  // encoding held while the path drains
+		var sent [4]int64          // sentTotal at each of the last four ticks
+		var rrSeen int64           // the receiver report last taken into account
+		holding := false           // encoding held while the path drains
+		var urgentCh chan struct{} // the connection's transport-cc alarm (twcc.go)
+		var lastSentBps int64
 		for i := 0; ; i++ {
+			urgent := false
 			select {
 			case <-ctx.Done():
 				return
 			case <-t.C:
+			case <-urgentCh:
+				urgent = true // a queue jumped between ticks: step now, not up to 250 ms later
+				i--           // not a tick: the per-second history stays on ticks
 			}
 			s := viaRTC()
 			if s == nil {
@@ -373,6 +379,7 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 			}
 			if s != cur { // a new connection (maybe a new network): fresh sent history
 				cur = s
+				urgentCh = s.urgent
 				for j := range sent {
 					sent[j] = s.sentTotal.Load()
 				}
@@ -396,8 +403,12 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 				rememberGoodRate(key, ctl.Good)
 			}
 			total := s.sentTotal.Load()
-			sentBps := (total - sent[i%4]) * 8 // over the last second
-			sent[i%4] = total
+			sentBps := lastSentBps
+			if !urgent {
+				sentBps = (total - sent[i%4]) * 8 // over the last second
+				sent[i%4] = total
+				lastSentBps = sentBps
+			}
 			ctl.Max = maxBitrate.Load()
 			if strings.Contains(key, "|relay|") {
 				ctl.Max = min(ctl.Max, derpMaxBitrate) // a TCP relay: less to queue in it

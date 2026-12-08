@@ -73,9 +73,16 @@ type rtcSession struct {
 	rrLoss  atomic.Int64 // per-mille lost, from the viewer's receiver reports
 	rrAt    atomic.Int64 // unix ms of the last report
 
-	probeMu  sync.Mutex
-	floor    ratectl.RTTFloor // probe round trips → standing queue (ratectl.go)
-	lastPong time.Time        // zero until the first reply
+	probeMu   sync.Mutex
+	floor     ratectl.RTTFloor // probe round trips → standing queue (ratectl.go)
+	lastPong  time.Time        // zero until the first reply
+	twccFloor ratectl.RTTFloor // transport-cc one-way delays → standing queue (twcc.go)
+	lastTWCC  time.Time
+
+	twccMu   sync.Mutex
+	twccSent [4096]twccSend // send time by transport-wide sequence number
+	twccBase int64          // first one-way delay seen, so readings stay positive
+	urgent   chan struct{}  // the transport-cc queue just jumped: run the rate controller now
 
 	mu      sync.Mutex
 	hevc    bool
@@ -172,7 +179,7 @@ func (a *app) newRTC(offer string, hevc, sound bool, onKeyframe, onConnected, on
 	}
 
 	m := &webrtc.MediaEngine{}
-	feedback := []webrtc.RTCPFeedback{{Type: "nack"}, {Type: "nack", Parameter: "pli"}, {Type: "ccm", Parameter: "fir"}}
+	feedback := []webrtc.RTCPFeedback{{Type: "nack"}, {Type: "nack", Parameter: "pli"}, {Type: "ccm", Parameter: "fir"}, {Type: webrtc.TypeRTCPFBTransportCC}}
 	mime := webrtc.MimeTypeH264
 	fmtps := map[webrtc.PayloadType]string{
 		102: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c1f",
@@ -198,17 +205,22 @@ func (a *app) newRTC(offer string, hevc, sound bool, onKeyframe, onConnected, on
 		}
 	}
 
-	s := &rtcSession{done: make(chan struct{}), hevc: hevc}
+	s := &rtcSession{done: make(chan struct{}), hevc: hevc, urgent: make(chan struct{}, 1)}
 	// Only what the stream uses: NACK retransmits (trimmed by nackLimiter) and RTCP reports,
-	// whose loss figure feeds the rate controller. No congestion-control interceptor (GCC,
-	// transport-cc): Controller reads the queue directly, and those would cost work per packet.
+	// whose loss figure feeds the rate controller. No congestion-control interceptor (GCC):
+	// Controller reads the queue directly. Transport-cc feedback is negotiated, but only its
+	// arrival times are used, as a second queue reading (twcc.go).
 	// Pacing is our own (sendLoop): pion's pacer only comes with its congestion control.
 	reg := &interceptor.Registry{}
+	reg.Add(twccRecorderFactory{s})                                                  // innermost of the senders: sees the transport-cc numbers added below
 	reg.Add(ratectl.NackLimiterFactory{RateBps: &s.rateBps, Droppable: s.droppable}) // ahead of the NACK responder: trims its work
 	if err := webrtc.ConfigureNack(m, reg); err != nil {
 		return nil, "", err
 	}
 	if err := webrtc.ConfigureRTCPReports(reg); err != nil {
+		return nil, "", err
+	}
+	if err := webrtc.ConfigureTWCCHeaderExtensionSender(m, reg); err != nil { // numbers for transport-cc (twcc.go)
 		return nil, "", err
 	}
 
@@ -258,6 +270,15 @@ func (a *app) newRTC(offer string, hevc, sound bool, onKeyframe, onConnected, on
 				return
 			}
 			for _, p := range pkts {
+				if fb, ok := p.(*rtcp.TransportLayerCC); ok {
+					if s.onTWCC(fb) {
+						select {
+						case s.urgent <- struct{}{}:
+						default:
+						}
+					}
+					continue
+				}
 				if rr, ok := p.(*rtcp.ReceiverReport); ok {
 					for _, rep := range rr.Reports {
 						s.rrLoss.Store(int64(rep.FractionLost) * 1000 / 256)
@@ -612,7 +633,11 @@ func (s *rtcSession) queueMs() int64 {
 	if time.Since(s.lastPong) > 1500*time.Millisecond {
 		return ratectl.QueueSevere + 1
 	}
-	return s.floor.Queue(time.Now())
+	q := s.floor.Queue(time.Now())
+	if time.Since(s.lastTWCC) < time.Second {
+		q = max(q, s.twccFloor.Queue(time.Now())) // the fresher, per-packet reading, when the browser sends it
+	}
+	return q
 }
 
 // newLoss is the packet loss in the viewer's latest receiver report (0..1), once per
