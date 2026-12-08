@@ -67,6 +67,7 @@ type rtcSession struct {
 	sentBytes atomic.Int64
 	sentTotal atomic.Int64 // never reset: the rate controller reads its own deltas
 	move      atomic.Pointer[webrtc.DataChannel]
+	tiles     atomic.Pointer[webrtc.DataChannel] // lossless still tiles (tiles.go), if the viewer opened it
 	done      chan struct{}
 
 	rateBps atomic.Int64 // encoder target, for the retransmit budget (nacklimit.go)
@@ -135,6 +136,7 @@ type frameInfo struct {
 	token uint64
 	flags byte
 	ok    bool
+	tiles []byte // cells changed since the last frame (still tiles on), see tilesTag
 }
 
 // ltrFrame maps a sent frame's RTP timestamp to its LTR token, for the viewer's acks.
@@ -303,7 +305,7 @@ func (a *app) newRTC(offer string, hevc, sound bool, onKeyframe, onConnected, on
 	}()
 	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
 		label := dc.Label()
-		if label != "input" && label != "move" {
+		if label != "input" && label != "move" && label != "tiles" {
 			dc.Close()
 			return
 		}
@@ -313,7 +315,13 @@ func (a *app) newRTC(offer string, hevc, sound bool, onKeyframe, onConnected, on
 				s.move.Store(dc)
 				go s.probeLoop()
 			}
+			if label == "tiles" {
+				s.tiles.Store(dc)
+			}
 		})
+		if label == "tiles" {
+			return // Mac → viewer only: nothing it sends is read
+		}
 		dc.OnMessage(func(m webrtc.DataChannelMessage) {
 			if m.IsString {
 				onInput(m.Data, func(b []byte) { dc.SendText(string(b)) })
@@ -430,6 +438,9 @@ func (s *rtcSession) writeFrame(msg []byte) error {
 	if s.hevc {
 		tid1 = hevcTid1(msg[10:])
 	}
+	if len(info.tiles) > 0 {
+		annexB = append(append(annexB, 0, 0, 0, 1), tilesTag(s.hevc, tid1, info.tiles)...)
+	}
 	annexB = append(append(annexB, 0, 0, 0, 1), frameTag(s.hevc, tid1, s.frameNo, s.refNo, flags)...)
 	annexB = appendAnnexB(annexB, msg[10:])
 	if key {
@@ -454,13 +465,18 @@ func (s *rtcSession) writeFrame(msg []byte) error {
 	return nil
 }
 
-// setInfo keeps the helper's note on the frame that follows it ([5][u64 token][u8 flags]).
+// setInfo keeps the helper's note on the frame that follows it ([5][u64 token][u8 flags],
+// then with still tiles on the cells it changed: [u32 capture number][u8 cols][u8 rows][bits]).
 func (s *rtcSession) setInfo(msg []byte) {
 	if len(msg) < 10 {
 		return
 	}
+	info := frameInfo{token: binary.BigEndian.Uint64(msg[1:9]), flags: msg[9], ok: true}
+	if note := msg[10:]; validTileNote(note) {
+		info.tiles = append([]byte(nil), note...)
+	}
 	s.mu.Lock()
-	s.info = frameInfo{token: binary.BigEndian.Uint64(msg[1:9]), flags: msg[9], ok: true}
+	s.info = info
 	s.mu.Unlock()
 }
 

@@ -63,6 +63,7 @@ var allowedCmds = map[string]bool{
 var viewOnlyCmds = map[string]bool{
 	"kf": true, "resend": true, "ping": true, "spong": true, "bye": true, "vstats": true, "dlog": true, "fack": true,
 	"lack": true, "lost": true, "ltr": true, // direct video's loss recovery (frametag.go)
+	"tiles": true, // still tiles: resend them all, or stop (tiles.go)
 }
 
 // mayForward is forward's first check: may this viewer send command t at all?
@@ -204,6 +205,7 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 		hevc       atomic.Bool  // the viewer asked for HEVC (it checked it can decode it)
 		sound      atomic.Bool  // the viewer turned sound on (WebRTC only)
 		ltrWanted  atomic.Bool  // the viewer asked for LTR loss recovery (direct video)
+		tilesOn    atomic.Bool  // the viewer asked for lossless still tiles (tiles.go)
 		wsSent     atomic.Int64 // video bytes written to the WebSocket
 		wsAcked    atomic.Int64 // ...and acknowledged by the viewer (fack); -1 = it doesn't ack
 		scalePct   atomic.Int64 // capture size, % of what the viewer asked for (see ratectl/scale.go)
@@ -238,6 +240,12 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 		if typ == 5 { // the next frame's LTR token and flags: only the WebRTC path uses them
 			if s := viaRTC(); s != nil {
 				s.setInfo(buf)
+			}
+			return
+		}
+		if typ == 6 { // a lossless still tile: only over WebRTC, and only if the viewer asked
+			if s := viaRTC(); s != nil && tilesOn.Load() {
+				s.sendTile(buf)
 			}
 			return
 		}
@@ -433,6 +441,14 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 				dlog("hold over (queue %d ms)", q)
 				toHelper(map[string]any{"t": "hold", "ms": 0})
 			}
+			// Still tiles may use what video leaves of the rate, while the path is clear.
+			if b, open := s.tilesBuffered(); tilesOn.Load() && open && !urgent {
+				credit := 0
+				if !holding {
+					credit = tileCredit(br, sentBps, q, b, 250)
+				}
+				toHelper(map[string]any{"t": "tilecredit", "bytes": credit})
+			}
 			ctlState.Store(map[string]any{"q": q, "loss": loss, "good": ctl.Good, "cutAt": ctl.CutAt, "sentBps": sentBps})
 			if d := br - bitrate.Load(); d > br/20 || -d > br/20 {
 				dlog("rate %d → %d kbps (queue %d ms, loss %.0f%%, sent %d kbps, last good %d kbps)",
@@ -574,6 +590,16 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 				on, _ := c["on"].(bool)
 				s.ltrOn.Store(on && ltrWanted.Load())
 				dlog("viewer repairs losses itself: %v", s.ltrOn.Load())
+			}
+		case t == "tiles": // still tiles: the viewer lost track (send them all again), or stopped drawing them
+			if !tilesOn.Load() {
+				return
+			}
+			if on, ok := c["on"].(bool); ok && !on {
+				tilesOn.Store(false)
+				toHelper(map[string]any{"t": "tiles", "on": false})
+			} else if c["reset"] == true {
+				toHelper(map[string]any{"t": "tilereset"})
 			}
 		case t == "bye": // the viewer is leaving (page hidden or closed): end now, not at a timeout
 			dlog("viewer said bye")
@@ -718,7 +744,11 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 			if c["layers"] != true {
 				delete(c, "layers")
 			}
+			if c["tiles"] != true {
+				delete(c, "tiles")
+			}
 			ltrWanted.Store(c["ltr"] == true)
+			tilesOn.Store(c["tiles"] == true)
 			sound.Store(c["audio"] == true)
 			if mb, ok := c["maxbr"].(float64); ok && mb >= minBitrate {
 				maxBitrate.Store(min(int64(mb), 50_000_000))
@@ -733,6 +763,10 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 			c["scale"] = float64(scalePct.Load()) / 100 // a restart keeps the current scale
 			c["viewer"] = viewer
 			delete(c, "guest") // only ever set here, never by the viewer
+			delete(c, "nomodes")
+			if debugOff("modes") {
+				c["nomodes"] = true // refine timing from before damage modes (debug builds only)
+			}
 			delete(c, "viewOnly")
 			if guest != "" { // the Mac's panel names the guest
 				c["guest"], c["viewOnly"] = guest, viewOnly

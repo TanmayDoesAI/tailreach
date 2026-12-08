@@ -35,6 +35,42 @@ func frameTag(hevc bool, tid1 byte, n, refs uint32, flags byte) []byte {
 	return appendEscaped(nal, rbsp)
 }
 
+// With still tiles on (?tiles=1, tiles.go), a frame also carries which screen cells changed
+// since the frame before it, in a second SEI message in front of the tag:
+//
+//	payload: [16-byte tilesUUID][u32 capture number][u8 columns][u8 rows][one bit per cell, row by row]
+//
+// The viewer drops any lossless tile of a cell a newer capture changed, before that
+// frame is shown: a still tile can never stay over moving content.
+var tilesUUID = [16]byte{0x74, 0x61, 0x69, 0x6c, 0x72, 0x65, 0x61, 0x63, 0x68, 0x2d, 0x74, 0x69, 0x6c, 0x65, 0x73, 0x31} // "tailreach-tiles1"
+
+// maxTileNote is the most a note's payload (after the UUID) may hold: 16x16 cells.
+const maxTileNote = 4 + 2 + 32
+
+// tilesTag is the SEI NAL unit (without a start code) carrying a frame's changed cells.
+// note is [u32 capture number][u8 columns][u8 rows][bits], as the helper sent it.
+func tilesTag(hevc bool, tid1 byte, note []byte) []byte {
+	var rbsp []byte
+	rbsp = append(rbsp, 5, byte(16+len(note)))
+	rbsp = append(rbsp, tilesUUID[:]...)
+	rbsp = append(rbsp, note...)
+	rbsp = append(rbsp, 0x80)
+	nal := []byte{6}
+	if hevc {
+		nal = []byte{39 << 1, max(1, tid1&7)}
+	}
+	return appendEscaped(nal, rbsp)
+}
+
+// validTileNote checks a helper's note: a whole bitmap for its grid, no bigger than 16x16.
+func validTileNote(note []byte) bool {
+	if len(note) < 6 || len(note) > maxTileNote {
+		return false
+	}
+	cols, rows := int(note[4]), int(note[5])
+	return cols > 0 && rows > 0 && cols <= 16 && rows <= 16 && len(note) == 6+(cols*rows+7)/8
+}
+
 // appendEscaped appends an RBSP with emulation prevention: a 3 after any two zero bytes
 // that are followed by a byte of 3 or less, so the payload never looks like a start code.
 func appendEscaped(dst, rbsp []byte) []byte {
