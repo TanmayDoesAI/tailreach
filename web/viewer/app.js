@@ -648,7 +648,11 @@ const freshDecoderPerKey = /Firefox\//.test(navigator.userAgent);
 // way, so a gap waits a moment for the missing frame before it counts as a loss.
 const TAG_ACK = 1, TAG_REFRESH = 2, TAG_NOREF = 4;
 const TAG_UUID = 'tailreach-frame1';
-const GAP_WAIT = 100;   // ms to wait for a missing frame
+// How long to wait for a missing frame: its resend needs a round trip to arrive, so on a
+// far-away Mac (a Mac mini a country away) 100 ms would give up on every repair that was
+// already coming. Bounded: past that, asking for a repair is quicker than waiting.
+let rttBase = 0;
+function gapWait() { return Math.min(400, Math.max(100, rttBase * 1.2 + 20)); }
 let tagLast = null;     // { n, r } of the last frame fed to the decoder
 let tagHeld = [];       // frames after a gap, waiting for it to fill
 let tagGapTimer = 0;
@@ -722,7 +726,7 @@ function directFeed(f) {
   tagHeld.sort((a, b) => a.tag.n - b.tag.n);
   while (tagHeld.length && tagFits(tagHeld[0])) tagFeed(tagHeld.shift());
   if (!tagHeld.length) { clearTimeout(tagGapTimer); tagGapTimer = 0; return; }
-  if (!tagGapTimer) tagGapTimer = setTimeout(tagGapExpired, GAP_WAIT);
+  if (!tagGapTimer) tagGapTimer = setTimeout(tagGapExpired, gapWait());
 }
 
 // The missing frame didn't come: a loss. Whatever is held after it can't be decoded.
@@ -1024,7 +1028,11 @@ function onEvent(ev) {
       stats.scale = ev.scale || 1;   // the Mac captures fewer pixels on a slow link (layout and input don't care)
       document.body.classList.toggle('relayed', !!stats.path && stats.path !== 'direct');
       break;
-    case 'pong': stats.rtt = Math.round(performance.now() - ev.at); break;
+    case 'pong':
+      stats.rtt = Math.round(performance.now() - ev.at);
+      // the path's base round trip: drops at once, rises slowly (one slow reply is a queue, not distance)
+      rttBase = rttBase ? Math.min(stats.rtt, rttBase + (stats.rtt - rttBase) * 0.1) : stats.rtt;
+      break;
     case 'sping':   // the Mac's path probe: answer at once, on the same unordered channel
       if (moveDC?.readyState === 'open') moveDC.send(JSON.stringify({ t: 'spong', at: ev.at }));
       break;
