@@ -320,3 +320,6 @@ textarea, input:not([type]), input[type="password"] {
 #busy { z-index: 42; }
 #busy .primary + .primary { margin-top: 2px; }
 .primary.secondary { background: var(--fill-hover); color: var(--text); font-weight: 500; font-size: 14px; height: 40px; }
+
+/* A second screen shows only its own display: no picking another one. */
+body.second #displayRow { display: none !important; }

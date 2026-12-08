@@ -143,6 +143,10 @@ let takeNext = false;      // the next connection takes the Mac from whoever has
 let watchNext = new URLSearchParams(location.search).has('watch');   // the next connection only watches (…/mac/?watch: a link to just watch)
 let watching = false;      // this one is watching
 let closeExtNext = false;  // ...and removes the extended display once it's in
+// Second screen: this tab shows only its own extended display, alongside whoever has the
+// Mac (vdisplay.go). Kept for the tab's life, so a reload or reconnect stays one.
+let secondScreen = sessionStorage.getItem('lane') === 'ext';
+let extReady = false;      // this connection's extended display is up (a second screen starts with it)
 
 function connect() {
   if (ws || stopped) return;
@@ -152,6 +156,8 @@ function connect() {
   if (takeNext) url.searchParams.set('take', '1');
   watching = watchNext;
   if (watching) url.searchParams.set('watch', '1');
+  else if (secondScreen) url.searchParams.set('lane', 'ext');
+  document.body.classList.toggle('second', secondScreen && !watching);
   markWatching();
   url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
   ws = new WebSocket(url);
@@ -161,6 +167,7 @@ function connect() {
     retry = 0;
     lostSince = 0;
     extBusy = false;
+    extReady = false;
     if (takeNext && closeExtNext) send({ t: 'unextend' });
     takeNext = closeExtNext = false;
     sendStart();
@@ -196,6 +203,9 @@ function connect() {
 }
 
 function sendStart() {
+  // A second screen shows its own display only: make sure it's up (the same one if it
+  // still is: a reconnect finds its windows where they were), then start on it.
+  if (secondScreen && !watching && !extReady) { if (!extBusy) sendExtend(); return; }
   const p = PRESETS[settings.quality] || PRESETS.auto;
   const side = Math.min(p.maxSide, Math.round(Math.max(screen.width, screen.height) * devicePixelRatio));
   // rtcFirst: no WebSocket video while WebRTC connects. Over a relay (just after a
@@ -211,6 +221,7 @@ function inUse(by) {
   setState('off', '');
   $('#busyBy').textContent = by || 'another device';
   $('#busyExt').classList.toggle('hidden', !busyInfo.extended);
+  $('#busySecond').classList.toggle('hidden', !busyInfo.second);
   $('#busy').classList.remove('hidden');
 }
 
@@ -235,6 +246,30 @@ function watchEnded(reason) {
   markWatching();
   setState('off', reason ? reason[0].toUpperCase() + reason.slice(1) + '.' : 'Nothing to watch.');
   retryButton('Connect');
+}
+
+// Be a second screen instead: a display of this device's own, next to whoever has the Mac.
+function useAsSecondScreen() {
+  $('#busy').classList.add('hidden');
+  sessionStorage.setItem('lane', 'ext');
+  secondScreen = true;
+  stopped = false;
+  retry = 0;
+  connect();
+  document.documentElement.requestFullscreen?.().catch(() => {});   // needs this tap
+}
+
+function secondScreenEnded(note) {
+  sessionStorage.removeItem('lane');
+  secondScreen = false;
+  stopped = true;
+  hasFrame = false;
+  ws?.close(1000, 'Second screen closed');
+  stopRTC(false);
+  setState('off', note || 'The second screen was closed.');
+  splashAction('Connect again', '');
+  const a = $('#splashAction');
+  a.onclick = (e) => { e.preventDefault(); a.classList.add('hidden'); a.onclick = null; stopped = false; retry = 0; connect(); };
 }
 
 function leaveBusy(take, closeExt) {
@@ -962,6 +997,9 @@ function onEvent(ev) {
     case 'busy': busyInfo = ev; break;
     case 'extended':
       extBusy = false;
+      if (ev.name) { extName = ev.name; store.set('extName', ev.name); }   // which display is this device's
+      if (secondScreen && !watching && (ev.error || !ev.id)) { secondScreenEnded(ev.error); break; }
+      if (ev.id) extReady = true;
       if (ev.error) { $('#extErr').textContent = ev.error; markExtend(); break; }
       // The Mac announces the new display a moment later: switch to it when it shows up in
       // the list (or after 2 s regardless). 0 means it was removed.
@@ -1991,7 +2029,8 @@ function endViewing() {
   kbd.blur();
   // Exit means done: remove the extended display now. A drop or closed tab instead
   // leaves it for the server's idle timeout, so a reconnect finds the windows in place.
-  if (extActive()) send({ t: 'unextend' });
+  if (extActive() || secondScreen) send({ t: 'unextend' });
+  sessionStorage.removeItem('lane');
   ws?.close(1000, 'Viewer exited');
   stopRTC(false);
   resetDecoder();
@@ -2040,6 +2079,7 @@ const actions = {
   busyTake: () => leaveBusy(true, false),
   busyWatch: () => watchInstead(),
   busyTakeClose: () => leaveBusy(true, true),
+  busySecond: () => useAsSecondScreen(),
   busyNo: () => leaveBusy(false, false),
   extendPanel: () => openExtend(true),
   extendClose: () => openExtend(false),
@@ -2053,9 +2093,11 @@ const actions = {
 // ---------- extended display ----------
 // Ask the Mac for a virtual second display the size of this screen, then show it. From a
 // laptop or desktop browser it goes full screen, and the mouse then works like a monitor's.
-const EXT_NAME = 'Extended display';   // matches vdisplay.go
-const extActive = () => displays.some((d) => d.name === EXT_NAME);
-const extShown = () => displays.some((d) => d.name === EXT_NAME && d.id === shownDisplay);
+// This device's own: "Extended display", or "Extended display 2" when another device has
+// the first (vdisplay.go extSlotName). The Mac says which in its reply to extend.
+let extName = store.get('extName', 'Extended display');
+const extActive = () => displays.some((d) => d.name === extName);
+const extShown = () => displays.some((d) => d.name === extName && d.id === shownDisplay);
 let extBusy = false;
 
 // From a 1.5x screen up the Mac makes it Retina: this screen's size in points, twice the
@@ -2118,7 +2160,7 @@ function startExtend() {
 }
 
 function showExtend() {
-  const d = displays.find((x) => x.name === EXT_NAME);
+  const d = displays.find((x) => x.name === extName);
   if (!d) return;
   chooseDisplay(d.id);
   openExtend(false);
