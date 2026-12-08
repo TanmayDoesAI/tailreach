@@ -148,6 +148,7 @@ func doctor(args []string) error {
 			d.warn("No device password: new devices sign in with a 6-digit code shown on this Mac", "run `"+me+" password` yourself (not an agent: it's your password)")
 		}
 	}
+	d.remote(st)
 	if b, _ := st["screenSharing"].(bool); b {
 		d.ok("Screen Sharing on (unlocking the lock screen)")
 	} else if mac {
@@ -200,6 +201,34 @@ func doctor(args []string) error {
 }
 
 // keepAwake says whether the Mac stays awake (and so reachable), and on what power.
+// remote: a Mac with no display of its own is most likely far away (a Mac mini in a data
+// center), where a few things decide whether it stays reachable and fast.
+func (d *checkup) remote(st map[string]any) {
+	headless, _ := st["headless"].(bool)
+	n, known := st["displaysOnline"].(float64)
+	if !headless && (!known || n > 0) {
+		return
+	}
+	if headless {
+		d.ok("No display of its own: viewers get a headless display, sized to the first one")
+	} else {
+		d.ok("No display of its own: the first viewer gets a headless display, sized to its screen")
+	}
+	if p, _ := st["tsPort"].(float64); p == 0 {
+		d.warn("Tailscale's port changes on every start, so a firewall in front of this Mac can't let direct connections in (far-away viewers may be relayed: slower)",
+			"add --ts-port 41641 to the flags it starts with (`tailreach install --ts-port 41641` plus the ones you use, e.g. --hub) and allow that UDP port in")
+	} else {
+		d.ok("Tailscale on fixed UDP port %d (allow it in at the firewall)", int(p))
+	}
+	out, _ := exec.Command("defaults", "read", "/Library/Preferences/com.apple.loginwindow", "autoLoginUser").Output()
+	if strings.TrimSpace(string(out)) == "" {
+		d.warn("No automatic login: after a restart, tailreach is offline until someone logs in",
+			"turn on automatic login (System Settings → Users & Groups; needs FileVault off), or keep Screen Sharing and Tailscale's system service to log in from afar")
+	} else {
+		d.ok("Automatic login on: tailreach comes back by itself after a restart")
+	}
+}
+
 func (d *checkup) keepAwake(st map[string]any, me string) {
 	on, ok := st["keepAwake"].(bool)
 	if !ok {

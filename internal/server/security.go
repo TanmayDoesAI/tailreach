@@ -651,6 +651,13 @@ func (a *app) control(req map[string]any) map[string]any {
 	st["managesLogin"] = a.auth2 != nil
 	st["mode"] = a.mode()
 	st["localWiFi"] = lanStatus()
+	st["tsPort"] = a.opt.tsPort
+	if _, ok := headlessOpen(); ok {
+		st["headless"] = true
+	}
+	if ids, err := onlineDisplays(); err == nil {
+		st["displaysOnline"] = len(ids) // headless included
+	}
 	if a.auth2 == nil {
 		st["hub"] = a.opt.via
 	}
