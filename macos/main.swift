@@ -11,6 +11,9 @@
 //             type 2 = video:          [u8 keyframe][u64 timestamp µs][length-prefixed NAL units]
 //             type 3 = event (json):   {"t":"started"|"error"|"cursor"|"displays",...}
 //             type 4 = audio:          [u64 timestamp µs][one 20 ms Opus packet] (only if the viewer asked)
+//             type 5 = frame info, just before its video message: [u64 LTR token, 0 = none][u8 flags]
+//                      flags: 1 = the encoder wants this frame acknowledged (LTR), 2 = an LTR
+//                      refresh (a P-frame that repairs a loss), 4 = no other frame refers to it
 //   stdin:   one JSON command per line (see `handle(_:)`)
 //             {"t":"scale","f":0.75} captures at that fraction of the size "start" asked for,
 //             without restarting capture. Only tailreach's rate control sends it (a low
@@ -18,6 +21,9 @@
 //             current one as "scale".
 //             {"t":"hold","ms":600} encodes nothing for that long (0 ends it): the path is
 //             backed up. Also only from tailreach's rate control.
+//             With "ltr" in "start" (long-term references): {"t":"ltrack","tok":N} says the
+//             viewer has frame N; {"t":"ltrfix"} repairs a loss with a P-frame that refers to
+//             an acknowledged frame (a keyframe if none is).
 import AppKit
 import ApplicationServices
 import AVFoundation
@@ -110,6 +116,9 @@ final class Encoder {
     var bitrate = 8_000_000
     var fps = 60
     var hevc = false // HEVC: sharper text at the same bitrate, for viewers that can decode it
+    var ltr = false  // long-term references: a loss is repaired with a small P-frame, not a keyframe
+    var refreshNext = false            // the next frame repairs a loss (ltrfix)
+    private var acked: [NSNumber] = [] // LTR tokens the viewer has, for the next frame
 
     func setup(width: Int, height: Int) {
         invalidate()
@@ -133,12 +142,20 @@ final class Encoder {
             hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_ConstrainedHigh_AutoLevel)
         set(s, kVTCompressionPropertyKey_ExpectedFrameRate, fps as CFNumber)
         set(s, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, 30 as CFNumber)
+        if ltr { set(s, kVTCompressionPropertyKey_EnableLTR, kCFBooleanTrue) }
         VTCompressionSessionPrepareToEncodeFrames(s)
         session = s
         lastConfig = nil
         forceKey = true
         boosted = false
+        refreshNext = false
+        acked = []
         setBitrate(bitrate)
+    }
+
+    /// The viewer has the frame with this LTR token: the encoder may refer to it from now on.
+    func ack(_ token: Int) {
+        if ltr, acked.count < 64 { acked.append(token as NSNumber) }
     }
 
     private var refused = Set<String>()
@@ -184,11 +201,22 @@ final class Encoder {
             setup(width: w, height: h)
         }
         guard let s = session else { return }
-        var props: CFDictionary?
+        var opts: [CFString: Any] = [:]
+        var refresh = false
         if forceKey {
-            props = [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary
+            opts[kVTEncodeFrameOptionKey_ForceKeyFrame] = kCFBooleanTrue
             forceKey = false
+            refreshNext = false
+        } else if refreshNext {
+            opts[kVTEncodeFrameOptionKey_ForceLTRRefresh] = kCFBooleanTrue
+            refreshNext = false
+            refresh = true
         }
+        if !acked.isEmpty {
+            opts[kVTEncodeFrameOptionKey_AcknowledgedLTRTokens] = acked as CFArray
+            acked = []
+        }
+        let props: CFDictionary? = opts.isEmpty ? nil : opts as CFDictionary
         #if DEBUG_LOG
         let t0 = CACurrentMediaTime()
         #endif
@@ -203,11 +231,11 @@ final class Encoder {
             #if DEBUG_LOG
             lag.add(encode: CACurrentMediaTime() - t0)
             #endif
-            self?.output(sb)
+            self?.output(sb, refresh: refresh)
         }
     }
 
-    private func output(_ sb: CMSampleBuffer) {
+    private func output(_ sb: CMSampleBuffer, refresh: Bool) {
         guard let block = sb.dataBuffer else { return }
         let attachments = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[CFString: Any]]
         let isKey = !((attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool) ?? false)
@@ -228,6 +256,14 @@ final class Encoder {
             p.append(cfg)
             emit(1, p)
         }
+
+        // What tailreach needs to know about this frame for loss recovery (type 5).
+        let token = (attachments?.first?[kVTSampleAttachmentKey_RequireLTRAcknowledgementToken] as? NSNumber)?.uint64Value ?? 0
+        let reference = (attachments?.first?[kCMSampleAttachmentKey_IsDependedOnByOthers] as? Bool) ?? true
+        var info = Data(count: 9)
+        withUnsafeBytes(of: token.bigEndian) { info.replaceSubrange(0..<8, with: $0) }
+        info[8] = (ltr && token != 0 ? 1 : 0) | (refresh && !isKey ? 2 : 0) | (reference ? 0 : 4)
+        emit(5, info)
 
         let len = CMBlockBufferGetDataLength(block)
         var p = Data(count: 9 + len)
@@ -347,7 +383,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var timer: DispatchSourceTimer?
     private var params: [Int] = []
     private var startedEvent: [String: Any] = [:]
-    private var wanted: (Int, Int, Int, Bool, CGDirectDisplayID, Bool, Bool)? // what the viewer asked for, for automatic retries
+    private var wanted: (Int, Int, Int, Bool, CGDirectDisplayID, Bool, Bool, Bool)? // what the viewer asked for, for automatic retries
     private var streamCfg: SCStreamConfiguration?
     private var fullW = 0, fullH = 0 // the size the viewer asked for: scale never goes above it
     private var scale = 1.0
@@ -384,17 +420,17 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         log("capture interrupted (\(why)); retry \(retries) in \(delay)s")
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
             guard viewing else { return }
-            Task { self.stream = nil; self.params = []; await self.start(maxW: w.0, maxH: w.1, fps: w.2, cursor: w.3, display: w.4, hevc: w.5, sound: w.6, scale: self.scale) }
+            Task { self.stream = nil; self.params = []; await self.start(maxW: w.0, maxH: w.1, fps: w.2, cursor: w.3, display: w.4, hevc: w.5, sound: w.6, ltr: w.7, scale: self.scale) }
         }
     }
 
     /// display 0 means the main display. One that's gone (unplugged) falls back to it too.
-    func start(maxW: Int, maxH: Int, fps: Int, cursor: Bool, display: CGDirectDisplayID, hevc: Bool, sound: Bool, scale: Double) async {
+    func start(maxW: Int, maxH: Int, fps: Int, cursor: Bool, display: CGDirectDisplayID, hevc: Bool, sound: Bool, ltr: Bool, scale: Double) async {
         // Same settings and still running (a viewer coming back): just send a fresh keyframe.
-        wanted = (maxW, maxH, fps, cursor, display, hevc, sound)
+        wanted = (maxW, maxH, fps, cursor, display, hevc, sound, ltr)
         self.scale = scale
         q.sync { holdUntil = 0 } // a new viewer: whatever held the last one's path is gone
-        let p = [maxW, maxH, fps, cursor ? 1 : 0, Int(display), hevc ? 1 : 0, sound ? 1 : 0]
+        let p = [maxW, maxH, fps, cursor ? 1 : 0, Int(display), hevc ? 1 : 0, sound ? 1 : 0, ltr ? 1 : 0]
         if stream != nil, p == params {
             dlog("start: same settings, still capturing: fresh keyframe only")
             await applyScale()
@@ -451,6 +487,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             q.sync {
                 enc.fps = fps
                 enc.hevc = hevc
+                enc.ltr = ltr
                 enc.setup(width: w, height: h)
                 lastPB = nil
             }
@@ -563,7 +600,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         t.setEventHandler { [weak self] in
             guard let self, let pb = self.lastPB, !self.holding else { return }
             let idle = Date().timeIntervalSince(self.lastFrameAt)
-            if (idle > 0.2 && self.refinements < 4) || self.enc.forceKey {
+            if (idle > 0.2 && self.refinements < 4) || self.enc.forceKey || self.enc.refreshNext {
                 self.refinements += 1
                 if idle > 0.2 { self.enc.boost(true) }
                 self.enc.encode(pb, pts: CMClockGetTime(CMClockGetHostTimeClock()))
@@ -574,6 +611,16 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func requestKeyframe() { dlog("keyframe requested"); q.async { self.enc.forceKey = true; self.encodeNowIfIdle() } }
+    func ackLTR(_ token: Int) { q.async { self.enc.ack(token) } }
+    /// A loss the viewer can't recover from by itself: with LTR, a small P-frame that refers
+    /// to a frame it has (the encoder makes a keyframe if it has none acknowledged).
+    func repairLoss() {
+        dlog("LTR refresh requested")
+        q.async {
+            if self.enc.ltr { self.enc.refreshNext = true } else { self.enc.forceKey = true }
+            self.encodeNowIfIdle()
+        }
+    }
     func resendConfig() { q.async { self.enc.resendConfig(); self.encodeNowIfIdle() } }
 
     /// A still screen produces no frames; answer a keyframe request right away from the
@@ -907,7 +954,8 @@ func handle(_ c: [String: Any]) {
             }
             await capture.start(maxW: max(320, w), maxH: max(240, h), fps: (10...120).contains(fps) ? fps : 60,
                                 cursor: !localCursor, display: display, hevc: c["codec"] as? String == "hevc",
-                                sound: c["audio"] as? Bool ?? false, scale: scaleFactor(num(c["scale"])))
+                                sound: c["audio"] as? Bool ?? false, ltr: c["ltr"] as? Bool ?? false,
+                                scale: scaleFactor(num(c["scale"])))
         }
     case "watchers": // sent by tailreach only (never forwarded from a viewer): how many watch alongside
         let n = Int(num(c["n"]))
@@ -920,6 +968,8 @@ func handle(_ c: [String: Any]) {
         }
     case "release": inputQ.async { input.releaseAll() }
     case "kf": capture.requestKeyframe()
+    case "ltrack": capture.ackLTR(Int(num(c["tok"])))
+    case "ltrfix": capture.repairLoss()
     case "resend": capture.resendConfig()
     case "displays": DispatchQueue.main.async { sendDisplays() }
     case "diag":
