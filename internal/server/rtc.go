@@ -95,7 +95,8 @@ type rtcSession struct {
 	info    frameInfo // what the helper said about the next frame (type 5)
 	ltr     [256]ltrFrame
 	ltrAt   int
-	ltrOn   atomic.Bool // the viewer repairs losses itself (direct video + LTR): keyframe requests from its <video> are ignored
+	noRef   [4096]seqMark // recent packets, by sequence number: was their frame one nothing refers to?
+	ltrOn   atomic.Bool   // the viewer repairs losses itself (direct video + LTR): keyframe requests from its <video> are ignored
 
 	sendq   chan pacedFrame // frames waiting for the pacer (sendLoop)
 	backlog atomic.Int64    // bytes queued for the pacer and not yet sent
@@ -133,6 +134,25 @@ type frameInfo struct {
 type ltrFrame struct {
 	ts    uint32
 	token uint64
+}
+
+type seqMark struct {
+	seq   uint16
+	set   bool
+	noRef bool
+}
+
+// droppable says a lost packet needn't be resent: nothing refers to its frame, and the
+// viewer's direct video copes with a gap of such frames (its hidden <video> would ask for a
+// keyframe, so not while that is what recovers losses).
+func (s *rtcSession) droppable(seq uint16) bool {
+	if !s.ltrOn.Load() {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := s.noRef[seq%uint16(len(s.noRef))]
+	return m.set && m.seq == seq && m.noRef
 }
 
 type pacedFrame struct {
@@ -184,7 +204,7 @@ func (a *app) newRTC(offer string, hevc, sound bool, onKeyframe, onConnected, on
 	// transport-cc): Controller reads the queue directly, and those would cost work per packet.
 	// Pacing is our own (sendLoop): pion's pacer only comes with its congestion control.
 	reg := &interceptor.Registry{}
-	reg.Add(ratectl.NackLimiterFactory{RateBps: &s.rateBps}) // ahead of the NACK responder: trims its work
+	reg.Add(ratectl.NackLimiterFactory{RateBps: &s.rateBps, Droppable: s.droppable}) // ahead of the NACK responder: trims its work
 	if err := webrtc.ConfigureNack(m, reg); err != nil {
 		return nil, "", err
 	}
@@ -395,14 +415,16 @@ func (s *rtcSession) writeFrame(msg []byte) error {
 		s.kfBytes = len(annexB)
 	}
 	pkts := s.pkt.Packetize(annexB, 0)
-	s.mu.Unlock()
 	s.sentBytes.Add(int64(len(annexB)))
 	s.sentTotal.Add(int64(len(annexB)))
 	size := 0
+	noRef := flags&tagNoRef != 0 && !key
 	for _, p := range pkts {
 		p.Timestamp = ts
 		size += len(p.Payload)
+		s.noRef[p.SequenceNumber%uint16(len(s.noRef))] = seqMark{p.SequenceNumber, true, noRef}
 	}
+	s.mu.Unlock()
 	s.backlog.Add(int64(size))
 	select {
 	case s.sendq <- pacedFrame{pkts, first}:

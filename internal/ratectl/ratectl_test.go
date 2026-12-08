@@ -272,6 +272,21 @@ func TestNackLimiter(t *testing.T) {
 	}
 }
 
+func TestNackLimiterDroppable(t *testing.T) {
+	var rate atomic.Int64
+	rate.Store(10_000_000)
+	l := &nackLimiter{rateBps: &rate, sent: map[uint16]nackRec{}, drop: func(seq uint16) bool { return seq%2 == 0 }}
+	nk := &rtcp.TransportLayerNack{Nacks: rtcp.NackPairsFromSequenceNumbers([]uint16{1, 2, 3, 4})}
+	l.trim(nk, time.Unix(0, 0))
+	var got []uint16
+	for _, p := range nk.Nacks {
+		got = append(got, p.PacketList()...)
+	}
+	if len(got) != 2 || got[0] != 1 || got[1] != 3 {
+		t.Errorf("resend %v, want only 1 and 3 (2 and 4 are droppable)", got)
+	}
+}
+
 // A queue that jumps in one sample is a sudden capacity drop: cut hard at once and say
 // so (Severe), rather than wait a tick for it to read as deep.
 func TestRateQueueJump(t *testing.T) {

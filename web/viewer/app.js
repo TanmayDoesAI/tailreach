@@ -198,7 +198,7 @@ function sendStart() {
   const side = Math.min(p.maxSide, Math.round(Math.max(screen.width, screen.height) * devicePixelRatio));
   // rtcFirst: no WebSocket video while WebRTC connects. Over a relay (just after a
   // network switch) it would run seconds behind; the last frame waits instead.
-  send({ t: 'start', w: side, h: side, fps: extShown() ? settings.extHz : +settings.fps, maxbr: p.maxbr, localCursor: true, display: settings.display, rtcFirst: rtcWanted(), codec: hevc ? 'hevc' : 'h264', audio: settings.audio && rtcWanted(), ltr: ltrWanted() });
+  send({ t: 'start', w: side, h: side, fps: extShown() ? settings.extHz : +settings.fps, maxbr: p.maxbr, localCursor: true, display: settings.display, rtcFirst: rtcWanted(), codec: hevc ? 'hevc' : 'h264', audio: settings.audio && rtcWanted(), ltr: ltrWanted(), layers: ltrWanted() && new URLSearchParams(location.search).has('layers') });
 }
 
 // Another device has the Mac. Ask, instead of kicking it (which makes the two fight).
@@ -605,6 +605,7 @@ let tagLost = false, tagLostAsked = -Infinity;
 const tagAcks = new Map();   // decoder timestamp → RTP timestamp, for frames to acknowledge once decoded
 
 // LTR loss recovery: opt-in for now (?ltr=1), and only where we decode frames ourselves.
+// With it, ?layers=1 adds temporal layers: lost packets of frames nothing refers to aren't resent.
 function ltrWanted() { return !!directCfg && !!directHow() && new URLSearchParams(location.search).has('ltr'); }
 
 // readTag finds our SEI message among the NAL units before the first slice.

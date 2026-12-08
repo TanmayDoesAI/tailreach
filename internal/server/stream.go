@@ -704,6 +704,9 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 			if c["ltr"] != true {
 				delete(c, "ltr")
 			}
+			if c["layers"] != true {
+				delete(c, "layers")
+			}
 			ltrWanted.Store(c["ltr"] == true)
 			sound.Store(c["audio"] == true)
 			if mb, ok := c["maxbr"].(float64); ok && mb >= minBitrate {

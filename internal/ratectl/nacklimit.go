@@ -15,13 +15,16 @@ import (
 // same thin link, more is lost, and the link stays saturated after the dip has ended
 // (measured: ~3000 resends a second against 50 packets of video). So:
 //   - each packet is resent at most twice, and not again within one round trip;
-//   - resends overall stay under a share of the video rate.
+//   - resends overall stay under a share of the video rate;
+//   - packets of frames nothing refers to (temporal layers) aren't resent at all when the
+//     receiver copes with losing them (Droppable): a late copy is no use to anyone.
 //
 // A packet that can't be repaired in time is better replaced: the viewer asks for a
 // keyframe when frames stay broken.
 type nackLimiter struct {
 	interceptor.NoOp
 	rateBps *atomic.Int64 // the encoder's current target, for the resend budget
+	drop    func(seq uint16) bool
 
 	mu     sync.Mutex
 	sent   map[uint16]nackRec
@@ -43,10 +46,14 @@ const (
 	nackForget     = 3 * time.Second
 )
 
-type NackLimiterFactory struct{ RateBps *atomic.Int64 }
+type NackLimiterFactory struct {
+	RateBps *atomic.Int64
+	// Droppable, if set, says a packet needn't be resent (its frame is one nothing refers to).
+	Droppable func(seq uint16) bool
+}
 
 func (f NackLimiterFactory) NewInterceptor(string) (interceptor.Interceptor, error) {
-	return &nackLimiter{rateBps: f.RateBps, sent: map[uint16]nackRec{}}, nil
+	return &nackLimiter{rateBps: f.RateBps, drop: f.Droppable, sent: map[uint16]nackRec{}}, nil
 }
 
 func (l *nackLimiter) BindRTCPReader(r interceptor.RTCPReader) interceptor.RTCPReader {
@@ -90,6 +97,9 @@ func (l *nackLimiter) trim(nk *rtcp.TransportLayerNack, now time.Time) {
 	var keep []uint16
 	for _, pair := range nk.Nacks {
 		pair.Range(func(seq uint16) bool {
+			if l.drop != nil && l.drop(seq) {
+				return true
+			}
 			r := l.sent[seq]
 			if r.n >= nackMaxResends || now.Sub(r.last) < nackSpacing || l.tokens < 1 {
 				return true
