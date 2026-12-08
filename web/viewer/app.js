@@ -314,6 +314,7 @@ function dlog(...parts) {
 // so the Mac's "Screen shared" panel goes away immediately rather than after a timeout.
 function leave() {
   releaseKeys();
+  mods();   // a modifier tapped on the toolbar doesn't carry over to whatever comes next
   send({ t: 'bye' });
   stopRTC(false);
   ws?.close();
@@ -1413,11 +1414,19 @@ surface.addEventListener('touchcancel', (e) => {
 document.addEventListener('gesturestart', (e) => e.preventDefault());
 
 // ---------- real mouse / trackpad (iPad with trackpad, laptops) ----------
+// Browsers deliver one pointermove per screen refresh; a mouse reports more often. The points
+// in between (coalesced) go to the Mac too, so strokes in drawing apps follow the hand rather
+// than joining the dots, at most four per event. The local cursor is drawn where the browser
+// predicts the pointer will be: for display only, the Mac only ever gets real positions.
 surface.addEventListener('pointermove', (e) => {
   if (e.pointerType !== 'mouse') return;
-  const p = toRemote(e.clientX, e.clientY);
-  send({ t: 'abs', x: p.x, y: p.y });
-  predictAbs(p);
+  const pts = e.getCoalescedEvents?.() || [];
+  for (const c of pts.length > 1 ? pts.slice(-4) : [e]) {
+    const p = toRemote(c.clientX, c.clientY);
+    send({ t: 'abs', x: p.x, y: p.y });
+  }
+  const ahead = e.getPredictedEvents?.().at?.(-1) || e;
+  predictAbs(toRemote(ahead.clientX, ahead.clientY));
 });
 // Pointer events carry no click count (their detail is always 0), so double and triple
 // clicks are counted here, the way macOS does: the same button again, soon, close by.
