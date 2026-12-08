@@ -35,13 +35,13 @@ The encoder's bitrate is set four times a second by `rateCtl` (`ratectl.go`). Th
 - **Probe gently near the last limit:** × 1.2 per second, × 1.05 near where the last cut happened.
 - **Floor and start:** 500 kbit/s floor, 3 Mbit/s start, up to what the viewer asks for (20 Mbit/s by default). A reconnect over a path seen in the last 30 minutes (same viewer; same direct address, peer relay or DERP region) starts at 70% of the rate it last ran clean at (`ratecache.go`, memory only), not at 3 Mbit/s again.
 
-**Pacing.** Each frame's packets leave at 2.5× the encoder's rate (at least 12 Mbit/s), after a first 10 packets that go at once (`sendLoop` in `rtc.go`). A typical frame fits in those and leaves the moment it is encoded; a keyframe is spread out instead of landing on the radio or a bottleneck as one burst, where its tail and everything behind it would be dropped. A connection's first keyframe goes unpaced. If frames wait for the pacer longer than 500 ms, that counts as a queue.
+**Pacing.** Each frame's packets leave at 2.5× the encoder's rate (at least 12 Mbit/s, and at least 1.25× what the encoder actually produced over the last 250 ms), after a first 10 packets that go at once (`sendLoop` in `rtc.go`). A typical frame fits in those and leaves the moment it is encoded; a keyframe is spread out instead of landing on the radio or a bottleneck as one burst, where its tail and everything behind it would be dropped. A connection's first keyframe goes unpaced. The produced-rate floor is for the stream's start, where the encoder makes several times its target: paced at the target, that first second queued up 150–230 ms. If frames wait for the pacer longer than 500 ms, that counts as a queue.
 
 **Keyframes are spaced by their airtime.** A keyframe asked for (a PLI, or the viewer's own `kf`) is made only if the last one was at least 300 ms ago *and* at least twice as long ago as it took to send at the current rate. On a slow link a 400 KB keyframe takes about a second to get through; asking for another before then only stacks them up.
 
 **Over a DERP relay** (TCP, shared) the maximum is 8 Mbit/s: anything above what it carries queues inside it, where the loss signal can't see it.
 
-**Retransmits.** Without a limit, every dip ended in a retransmit storm, about 3000 drops a second. `nackLimiter` caps resends: at most two per packet, at least 80 ms apart, and within 30% of the current bitrate.
+**Retransmits.** Without a limit, every dip ended in a retransmit storm, about 3000 drops a second. `nackLimiter` caps resends: at most two per packet, at least 80 ms apart (or 1.2 round trips, on a far-away Mac), and within 30% of the current bitrate. The controller's own waits stretch the same way: cuts, recoveries and probes wait for a round trip's worth of feedback (`waits` in `ratectl.go`).
 
 ## Losses on the direct-video path
 
