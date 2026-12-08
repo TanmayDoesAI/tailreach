@@ -13,7 +13,9 @@
 //             type 4 = audio:          [u64 timestamp µs][one 20 ms Opus packet] (only if the viewer asked)
 //             type 5 = frame info, just before its video message: [u64 LTR token, 0 = none][u8 flags]
 //                      flags: 1 = the encoder wants this frame acknowledged (LTR), 2 = an LTR
-//                      refresh (a P-frame that repairs a loss), 4 = no other frame refers to it
+//                      refresh (a P-frame that repairs a loss), 4 = no other frame refers to it;
+//                      with still tiles, the changed cells follow (see "tiles" below)
+//             type 6 = a lossless still tile (only with "tiles"; see below)
 //   stdin:   one JSON command per line (see `handle(_:)`)
 //             {"t":"scale","f":0.75} captures at that fraction of the size "start" asked for,
 //             without restarting capture. Only tailreach's rate control sends it (a low
@@ -25,6 +27,12 @@
 //             viewer has frame N; {"t":"ltrfix"} repairs a loss with a P-frame that refers to
 //             an acknowledged frame (a keyframe if none is). "layers" in "start": temporal
 //             layers, every other frame one that nothing refers to.
+//             With "tiles" in "start" (lossless still tiles): capture is BGRA, each type 5
+//             also carries [u32 capture number][u8 cols][u8 rows][bits of the cells changed],
+//             and cells that stay still are sent as type 6 = [u32 capture number][u16 cell]
+//             [u16 x, y, w, h][u16 frame w, h][PNG], within {"t":"tilecredit","bytes":N} (renewed 4x a
+//             second). {"t":"tilereset"} sends them all again; {"t":"tiles","on":false} stops.
+//             All three come from tailreach only.
 import AppKit
 import ApplicationServices
 import AVFoundation
@@ -32,6 +40,7 @@ import Carbon
 import SwiftUI
 import CoreMedia
 import Foundation
+import ImageIO
 import IOKit
 import ScreenCaptureKit
 import VideoToolbox
@@ -119,7 +128,12 @@ final class Encoder {
     var hevc = false // HEVC: sharper text at the same bitrate, for viewers that can decode it
     var ltr = false  // long-term references: a loss is repaired with a small P-frame, not a keyframe
     var layers = false // temporal layers: every other frame is one nothing refers to, so losing it costs nothing
+    var tiles = false  // BGRA input (still tiles on): say the colour conversion outright
     var refreshNext = false            // the next frame repairs a loss (ltrfix)
+    // Still tiles: the changed-cell bits of frames handed to the encoder and not out yet.
+    // Each frame repeats them, so a frame the encoder drops loses no change (see note).
+    private let noteLock = NSLock()
+    private var unsent: [UInt8] = []
     private var acked: [NSNumber] = [] // LTR tokens the viewer has, for the next frame
 
     func setup(width: Int, height: Int) {
@@ -146,6 +160,11 @@ final class Encoder {
         set(s, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, 30 as CFNumber)
         if ltr { set(s, kVTCompressionPropertyKey_EnableLTR, kCFBooleanTrue) }
         if layers { set(s, kVTCompressionPropertyKey_BaseLayerFrameRateFraction, 0.5 as CFNumber) }
+        if tiles { // RGB in, so the encoder converts: to what every browser assumes
+            set(s, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2)
+            set(s, kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2)
+            set(s, kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2)
+        }
         VTCompressionSessionPrepareToEncodeFrames(s)
         session = s
         lastConfig = nil
@@ -153,6 +172,7 @@ final class Encoder {
         boosted = false
         refreshNext = false
         acked = []
+        noteLock.lock(); unsent = []; noteLock.unlock()
         setBitrate(bitrate)
     }
 
@@ -195,7 +215,9 @@ final class Encoder {
         set(s, kVTCompressionPropertyKey_AverageBitRate, bps as CFNumber)
     }
 
-    func encode(_ pb: CVPixelBuffer, pts: CMTime) {
+    /// note: with still tiles, [u32 capture number][u8 cols][u8 rows][bits of the cells
+    /// changed since the last frame] (Tiles.takeNote); it goes out in this frame's type 5.
+    func encode(_ pb: CVPixelBuffer, pts: CMTime, note: Data? = nil) {
         // The capture changed size (scale): a new session at the new size, which starts
         // with a keyframe and sends its new decoder config first.
         let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
@@ -220,6 +242,7 @@ final class Encoder {
             acked = []
         }
         let props: CFDictionary? = opts.isEmpty ? nil : opts as CFDictionary
+        let note = merge(note)
         #if DEBUG_LOG
         let t0 = CACurrentMediaTime()
         #endif
@@ -229,16 +252,50 @@ final class Encoder {
                 #if DEBUG_LOG
                 lag.add(drop: true) // the rate control skipped it (no sample buffer)
                 #endif
+                self?.dropped(note)
                 return
             }
             #if DEBUG_LOG
             lag.add(encode: CACurrentMediaTime() - t0)
             #endif
-            self?.output(sb, refresh: refresh)
+            self?.output(sb, refresh: refresh, note: note)
         }
     }
 
-    private func output(_ sb: CMSampleBuffer, refresh: Bool) {
+    /// This frame's note, plus the cells of frames still in the encoder (or dropped by it):
+    /// whichever of them comes out first tells the viewer. Kept until a frame carrying them is out.
+    private func merge(_ note: Data?) -> Data? {
+        guard var note, note.count > 6 else { return note }
+        noteLock.lock()
+        defer { noteLock.unlock() }
+        if unsent.count == note.count - 6 {
+            for i in unsent.indices { note[6 + i] |= unsent[i] }
+        }
+        unsent = [UInt8](note[6...])
+        return note
+    }
+
+    /// A frame is out: its cells are with the viewer, unless a later frame changed them again
+    /// (that frame carries them itself, and a drop puts them back).
+    private func delivered(_ note: Data?) {
+        guard let note, note.count > 6 else { return }
+        noteLock.lock()
+        defer { noteLock.unlock() }
+        if unsent.count == note.count - 6 {
+            for i in unsent.indices { unsent[i] &= ~note[6 + i] }
+        }
+    }
+
+    private func dropped(_ note: Data?) {
+        guard let note, note.count > 6 else { return }
+        noteLock.lock()
+        defer { noteLock.unlock() }
+        if unsent.count == note.count - 6 {
+            for i in unsent.indices { unsent[i] |= note[6 + i] }
+        }
+    }
+
+    private func output(_ sb: CMSampleBuffer, refresh: Bool, note: Data?) {
         guard let block = sb.dataBuffer else { return }
         let attachments = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[CFString: Any]]
         let isKey = !((attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool) ?? false)
@@ -266,7 +323,9 @@ final class Encoder {
         var info = Data(count: 9)
         withUnsafeBytes(of: token.bigEndian) { info.replaceSubrange(0..<8, with: $0) }
         info[8] = (ltr && token != 0 ? 1 : 0) | (refresh && !isKey ? 2 : 0) | (reference ? 0 : 4)
+        if let note { info.append(note) }
         emit(5, info)
+        delivered(note)
 
         let len = CMBlockBufferGetDataLength(block)
         var p = Data(count: 9 + len)
@@ -367,6 +426,254 @@ final class AudioEncoder {
     }
 }
 
+// MARK: - Still tiles (lossless text, opt-in: "tiles" in "start")
+
+/// The screen as a grid of cells: which ones each captured frame changed (ScreenCaptureKit's
+/// dirty rects), and which have stopped changing long enough to send again losslessly, as a
+/// PNG of the captured pixels that the viewer draws over the video. Every frame carries the
+/// cells changed since the one before (type 5), so the viewer drops a tile the moment newer
+/// content reaches its cell. Used only on the capture queue, except `encQ`.
+final class Tiles {
+    static let still = 0.2   // s a cell stays unchanged before it's sent as a tile
+    static let maxInFlight = 2
+    var on = false           // the viewer draws tiles; without, the grid only sizes the damage
+    var credit = 0           // tile bytes tailreach allows now (tilecredit), renewed 4 times a second
+    private(set) var cell = 256
+    private(set) var cols = 0, rows = 0
+    private var w = 0, h = 0
+    private var changedSeq: [UInt32] = [] // capture number of each cell's last change
+    private var changedAt: [CFTimeInterval] = []
+    private var sentSeq: [UInt32] = []    // ...of the change the tile sent covers (0: none sent)
+    private var pending: [UInt8] = []     // cells changed since the last note (bit i: byte i/8, MSB first)
+    private var inFlight = 0
+    #if DEBUG_LOG
+    private var hashes: [UInt64] = []     // each cell's pixels at the last check (dirty-rect audit)
+    private var markedSince: [UInt8] = []
+    private var checks = 0, missed = 0, checkedAt: CFTimeInterval = 0
+    #endif
+    private let encQ = DispatchQueue(label: "tiles", qos: .utility)
+
+    var count: Int { cols * rows }
+
+    /// Frames of this size from now on: a fresh grid (the viewer drops its tiles on a new size).
+    func resize(w: Int, h: Int, seq: UInt32) {
+        guard w != self.w || h != self.h else { return }
+        self.w = w
+        self.h = h
+        // 256-pixel cells, bigger past 4096 pixels: a frame's note has at most 16x16 cells.
+        cell = max(256, ((max(w, h) + 15) / 16 + 15) & ~15)
+        cols = (w + cell - 1) / cell
+        rows = (h + cell - 1) / cell
+        changedSeq = Array(repeating: seq, count: count)
+        changedAt = Array(repeating: 0, count: count)
+        sentSeq = Array(repeating: 0, count: count)
+        pending = Array(repeating: 0, count: (count + 7) / 8)
+        #if DEBUG_LOG
+        hashes = []
+        markedSince = pending
+        #endif
+    }
+
+    /// Send every tile again (a new viewer, or the viewer lost track of what it has).
+    func reset() {
+        sentSeq = Array(repeating: 0, count: count)
+    }
+
+    private func set(_ i: Int, seq: UInt32, now: CFTimeInterval) {
+        changedSeq[i] = seq
+        changedAt[i] = now
+        pending[i >> 3] |= 0x80 >> UInt8(i & 7)
+        #if DEBUG_LOG
+        if !markedSince.isEmpty { markedSince[i >> 3] |= 0x80 >> UInt8(i & 7) }
+        #endif
+    }
+
+    /// Marks the cells under these rects (frame pixels; nil: all of it) as changed by capture
+    /// seq. Returns the share of the screen's cells that changed.
+    func mark(_ rects: [CGRect]?, seq: UInt32, now: CFTimeInterval) -> Double {
+        guard count > 0 else { return 0 }
+        guard let rects else {
+            for i in 0..<count { set(i, seq: seq, now: now) }
+            return 1
+        }
+        var n = 0
+        let bounds = CGRect(x: 0, y: 0, width: w, height: h)
+        for r in rects {
+            let r = r.intersection(bounds)
+            if r.isNull || r.isEmpty { continue }
+            let c0 = Int(r.minX) / cell, c1 = min(cols - 1, (Int(r.maxX.rounded(.up)) - 1) / cell)
+            let r0 = Int(r.minY) / cell, r1 = min(rows - 1, (Int(r.maxY.rounded(.up)) - 1) / cell)
+            guard c0 <= c1, r0 <= r1 else { continue }
+            for row in r0...r1 {
+                for col in c0...c1 {
+                    let i = row * cols + col
+                    if changedSeq[i] != seq { n += 1 }
+                    set(i, seq: seq, now: now)
+                }
+            }
+        }
+        return Double(n) / Double(count)
+    }
+
+    /// The note for the frame about to be encoded: [u32 seq][u8 cols][u8 rows][bits], the
+    /// cells changed since the last note. Nil while tiles are off.
+    func takeNote(seq: UInt32) -> Data? {
+        guard on, count > 0 else { return nil }
+        var d = Data(capacity: 6 + pending.count)
+        withUnsafeBytes(of: seq.bigEndian) { d.append(contentsOf: $0) }
+        d.append(UInt8(cols))
+        d.append(UInt8(rows))
+        d.append(contentsOf: pending)
+        for i in pending.indices { pending[i] = 0 }
+        return d
+    }
+
+    /// Sends the cells that have been still a moment and aren't sent yet, newest change
+    /// first, while the credit lasts. pb is the latest capture (number seq).
+    func send(from pb: CVPixelBuffer, seq: UInt32, now: CFTimeInterval, done: @escaping (Int) -> Void) {
+        guard on, credit > 0, inFlight < Tiles.maxInFlight, count > 0,
+              CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferGetWidth(pb) == w, CVPixelBufferGetHeight(pb) == h else { return }
+        let due = (0..<count).filter { sentSeq[$0] != changedSeq[$0] && now - changedAt[$0] >= Tiles.still }
+            .sorted { changedAt[$0] > changedAt[$1] }
+        for i in due.prefix(Tiles.maxInFlight - inFlight) {
+            let x = i % cols * cell, y = i / cols * cell
+            let tw = min(cell, w - x), th = min(cell, h - y)
+            guard let px = Tiles.copy(pb, x: x, y: y, w: tw, h: th) else { return }
+            sentSeq[i] = changedSeq[i]
+            inFlight += 1
+            let (fw, fh) = (w, h)
+            encQ.async {
+                var n = 0
+                if let png = Tiles.png(px, w: tw, h: th) {
+                    var m = Data(capacity: 18 + png.count)
+                    withUnsafeBytes(of: seq.bigEndian) { m.append(contentsOf: $0) }
+                    for v in [i, x, y, tw, th, fw, fh] { withUnsafeBytes(of: UInt16(v).bigEndian) { m.append(contentsOf: $0) } }
+                    m.append(png)
+                    emit(6, m)
+                    n = m.count
+                }
+                done(n)
+            }
+        }
+    }
+
+    /// Called back on the capture queue once a tile is out (bytes sent, 0 if it failed).
+    func sent(_ bytes: Int) {
+        inFlight = max(0, inFlight - 1)
+        credit -= bytes
+    }
+
+    private static func copy(_ pb: CVPixelBuffer, x: Int, y: Int, w: Int, h: Int) -> Data? {
+        guard CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pb) else { return nil }
+        let stride = CVPixelBufferGetBytesPerRow(pb)
+        var d = Data(count: w * h * 4)
+        d.withUnsafeMutableBytes { out in
+            for row in 0..<h {
+                (out.baseAddress! + row * w * 4).copyMemory(from: base + (y + row) * stride + x * 4, byteCount: w * 4)
+            }
+        }
+        return d
+    }
+
+    /// A lossless PNG of BGRA pixels (sRGB, as captured), without the 3 KB colour profile
+    /// ImageIO embeds: browsers take an untagged PNG as sRGB anyway.
+    private static func png(_ px: Data, w: Int, h: Int) -> Data? {
+        guard let provider = CGDataProvider(data: px as CFData),
+              let cs = CGColorSpace(name: CGColorSpace.sRGB),
+              let img = CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4, space: cs,
+                                bitmapInfo: CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue),
+                                provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent) else { return nil }
+        let out = NSMutableData()
+        guard let dst = CGImageDestinationCreateWithData(out, "public.png" as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dst, img, nil)
+        guard CGImageDestinationFinalize(dst) else { return nil }
+        return stripPNGChunk(out as Data, "iCCP")
+    }
+
+    #if DEBUG_LOG
+    /// Debug builds: every 15th frame, check that every cell whose pixels changed was marked
+    /// by a dirty rect since the last check. A miss would leave a stale tile on the viewer.
+    func audit(_ pb: CVPixelBuffer, now: CFTimeInterval) {
+        checks += 1
+        guard on, checks % 15 == 0, CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferGetWidth(pb) == w, CVPixelBufferGetHeight(pb) == h,
+              CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess else { return }
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pb) else { return }
+        let stride = CVPixelBufferGetBytesPerRow(pb)
+        var now_ = [UInt64](repeating: 0xcbf29ce484222325, count: count)
+        for y in 0..<h {
+            let row = (base + y * stride).assumingMemoryBound(to: UInt32.self)
+            for col in 0..<cols {
+                var hv = now_[y / cell * cols + col]
+                for x in col * cell..<min(w, (col + 1) * cell) { hv = (hv ^ UInt64(row[x])) &* 0x100000001b3 }
+                now_[y / cell * cols + col] = hv
+            }
+        }
+        if hashes.count == count {
+            for i in 0..<count where hashes[i] != now_[i] && markedSince[i >> 3] & (0x80 >> UInt8(i & 7)) == 0 { missed += 1 }
+        }
+        hashes = now_
+        for i in markedSince.indices { markedSince[i] = 0 }
+        if missed > 0, now - checkedAt > 1 {
+            dlog("tiles: \(missed) changed cells had no dirty rect (stale tiles possible)")
+            missed = 0
+            checkedAt = now
+        }
+    }
+    #endif
+}
+
+/// A PNG without its chunks of this type.
+func stripPNGChunk(_ png: Data, _ type: String) -> Data {
+    let b = [UInt8](png)
+    guard b.count > 8 else { return png }
+    var out = Data(b[0..<8])
+    var i = 8
+    while i + 12 <= b.count {
+        let len = b[i..<i + 4].reduce(0) { $0 << 8 | Int($1) }
+        let end = i + 12 + len
+        guard end <= b.count else { return png }
+        if String(bytes: b[i + 4..<i + 8], encoding: .ascii) != type { out.append(contentsOf: b[i..<end]) }
+        i = end
+    }
+    return out
+}
+
+/// Text, or something moving? From how much of the screen each frame changes, with
+/// hysteresis: three frames in a row changing over 30% of the cells is motion (video,
+/// scrolling, a window drag); half a second under 10% is back to text (typing, a cursor).
+/// Text sharpens soon after it stops changing; motion waits longer, to keep the bits for frames.
+final class Damage {
+    var on = true // off: the timing from before (debug builds compare the two, "nomodes")
+    private(set) var motion = false
+    private var big = 0
+    private var smallSince: CFTimeInterval = 0
+
+    func add(_ share: Double, now: CFTimeInterval) {
+        big = share > 0.3 ? big + 1 : 0
+        if share < 0.1 {
+            if smallSince == 0 { smallSince = now }
+        } else {
+            smallSince = 0
+        }
+        if !motion, big >= 3 {
+            motion = true
+            dlog("damage: motion")
+        } else if motion, smallSince > 0, now - smallSince > 0.5 {
+            motion = false
+            dlog("damage: text")
+        }
+    }
+
+    /// Seconds still before the first sharpening re-encode, and how many there are.
+    var refineAfter: Double { !on ? 0.2 : motion ? 0.3 : 0.15 }
+    var refineCount: Int { !on || !motion ? 4 : 2 }
+}
+
 // MARK: - Capture (ScreenCaptureKit)
 
 /// The most pixels a second the stream captures and encodes: a 2560x1664 screen at 60 fps,
@@ -386,13 +693,16 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var timer: DispatchSourceTimer?
     private var params: [Int] = []
     private var startedEvent: [String: Any] = [:]
-    private var wanted: (Int, Int, Int, Bool, CGDirectDisplayID, Bool, Bool, Bool, Bool)? // what the viewer asked for, for automatic retries
+    private var wanted: (Int, Int, Int, Bool, CGDirectDisplayID, Bool, Bool, Bool, Bool, Bool)? // what the viewer asked for, for automatic retries
     private var streamCfg: SCStreamConfiguration?
     private var fullW = 0, fullH = 0 // the size the viewer asked for: scale never goes above it
     private var scale = 1.0
     private var retries = 0
     private var holdUntil: CFTimeInterval = 0 // no encoding before this (see hold)
     private var held = 0                      // frames not encoded because of a hold
+    let tiles = Tiles()
+    let damage = Damage()
+    private var seq: UInt32 = 0               // captures so far (a tile names the one it's from)
 
     /// While the path is backed up (tailreach sees a deep queue), frames that would only
     /// queue behind it aren't encoded at all. Skipping a frame before the encoder costs
@@ -423,17 +733,22 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         log("capture interrupted (\(why)); retry \(retries) in \(delay)s")
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
             guard viewing else { return }
-            Task { self.stream = nil; self.params = []; await self.start(maxW: w.0, maxH: w.1, fps: w.2, cursor: w.3, display: w.4, hevc: w.5, sound: w.6, ltr: w.7, layers: w.8, scale: self.scale) }
+            Task { self.stream = nil; self.params = []; await self.start(maxW: w.0, maxH: w.1, fps: w.2, cursor: w.3, display: w.4, hevc: w.5, sound: w.6, ltr: w.7, layers: w.8, tiles: w.9, scale: self.scale) }
         }
     }
 
     /// display 0 means the main display. One that's gone (unplugged) falls back to it too.
-    func start(maxW: Int, maxH: Int, fps: Int, cursor: Bool, display: CGDirectDisplayID, hevc: Bool, sound: Bool, ltr: Bool, layers: Bool, scale: Double) async {
+    func start(maxW: Int, maxH: Int, fps: Int, cursor: Bool, display: CGDirectDisplayID, hevc: Bool, sound: Bool, ltr: Bool, layers: Bool, tiles wantTiles: Bool, scale: Double) async {
         // Same settings and still running (a viewer coming back): just send a fresh keyframe.
-        wanted = (maxW, maxH, fps, cursor, display, hevc, sound, ltr, layers)
+        wanted = (maxW, maxH, fps, cursor, display, hevc, sound, ltr, layers, wantTiles)
         self.scale = scale
-        q.sync { holdUntil = 0 } // a new viewer: whatever held the last one's path is gone
-        let p = [maxW, maxH, fps, cursor ? 1 : 0, Int(display), hevc ? 1 : 0, sound ? 1 : 0, ltr ? 1 : 0, layers ? 1 : 0]
+        q.sync {
+            holdUntil = 0 // a new viewer: whatever held the last one's path is gone
+            tiles.on = wantTiles
+            tiles.credit = 0
+            tiles.reset() // ...and it has no tiles yet
+        }
+        let p = [maxW, maxH, fps, cursor ? 1 : 0, Int(display), hevc ? 1 : 0, sound ? 1 : 0, ltr ? 1 : 0, layers ? 1 : 0, wantTiles ? 1 : 0]
         if stream != nil, p == params {
             dlog("start: same settings, still capturing: fresh keyframe only")
             await applyScale()
@@ -474,8 +789,14 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             cfg.width = w
             cfg.height = h
             cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
-            cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange // what the encoder wants: no conversion
-            cfg.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
+            if wantTiles {
+                // Still tiles need the screen's own pixels, full colour. The encoder converts.
+                cfg.pixelFormat = kCVPixelFormatType_32BGRA
+                cfg.colorSpaceName = CGColorSpace.sRGB
+            } else {
+                cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange // what the encoder wants: no conversion
+                cfg.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
+            }
             cfg.queueDepth = 5
             cfg.showsCursor = cursor // false when the viewer draws the cursor itself (feels instant)
             // Sound only when the viewer turned it on (off by default). Never this helper's own.
@@ -492,6 +813,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                 enc.hevc = hevc
                 enc.ltr = ltr
                 enc.layers = layers
+                enc.tiles = wantTiles
                 enc.setup(width: w, height: h)
                 lastPB = nil
             }
@@ -573,15 +895,25 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         lastPB = pb
         lastFrameAt = Date()
         refinements = 0
+        // Which cells this frame changed (frame pixels; none given: take it all as changed).
+        seq &+= 1
+        if seq == 0 { seq = 1 }
+        let now = CACurrentMediaTime()
+        tiles.resize(w: CVPixelBufferGetWidth(pb), h: CVPixelBufferGetHeight(pb), seq: seq)
+        let rects = (info[.dirtyRects] as? [NSDictionary])?.compactMap { CGRect(dictionaryRepresentation: $0 as CFDictionary) }
+        damage.add(tiles.mark(rects, seq: seq, now: now), now: now)
+        #if DEBUG_LOG
+        tiles.audit(pb, now: now)
+        #endif
         if holding {
-            held += 1
+            held += 1 // its changed cells go with the next frame encoded
             return
         }
         #if DEBUG_LOG
         lag.add(capture: (CMClockGetTime(CMClockGetHostTimeClock()) - sb.presentationTimeStamp).seconds)
         #endif
         enc.boost(false)
-        enc.encode(pb, pts: sb.presentationTimeStamp)
+        enc.encode(pb, pts: sb.presentationTimeStamp, note: tiles.takeNote(seq: seq))
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -604,15 +936,28 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         t.setEventHandler { [weak self] in
             guard let self, let pb = self.lastPB, !self.holding else { return }
             let idle = Date().timeIntervalSince(self.lastFrameAt)
-            if (idle > 0.2 && self.refinements < 4) || self.enc.forceKey || self.enc.refreshNext {
+            let still = idle > self.damage.refineAfter
+            if (still && self.refinements < self.damage.refineCount) || self.enc.forceKey || self.enc.refreshNext {
                 self.refinements += 1
-                if idle > 0.2 { self.enc.boost(true) }
-                self.enc.encode(pb, pts: CMClockGetTime(CMClockGetHostTimeClock()))
+                if still { self.enc.boost(true) }
+                self.enc.encode(pb, pts: CMClockGetTime(CMClockGetHostTimeClock()), note: self.tiles.takeNote(seq: self.seq))
             }
+            self.sendTiles()
         }
         t.resume()
         timer = t
     }
+
+    /// Still tiles that are due, within the credit (on the capture queue).
+    private func sendTiles() {
+        guard let pb = lastPB else { return }
+        tiles.send(from: pb, seq: seq, now: CACurrentMediaTime()) { [weak self] n in
+            self?.q.async { self?.tiles.sent(n); self?.sendTiles() }
+        }
+    }
+    func tileCredit(_ bytes: Int) { q.async { self.tiles.credit = max(0, bytes); self.sendTiles() } }
+    func resendTiles() { q.async { self.tiles.reset() } }
+    func stopTiles() { q.async { self.tiles.on = false } }
 
     func requestKeyframe() { dlog("keyframe requested"); q.async { self.enc.forceKey = true; self.encodeNowIfIdle() } }
     func ackLTR(_ token: Int) { q.async { self.enc.ack(token) } }
@@ -631,7 +976,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     /// last one instead of waiting for the refinement timer.
     private func encodeNowIfIdle() {
         guard let pb = lastPB, !holding, Date().timeIntervalSince(lastFrameAt) > 0.05 else { return }
-        enc.encode(pb, pts: CMClockGetTime(CMClockGetHostTimeClock()))
+        enc.encode(pb, pts: CMClockGetTime(CMClockGetHostTimeClock()), note: tiles.takeNote(seq: seq))
     }
     func setBitrate(_ bps: Int) { q.async { self.enc.setBitrate(bps) } }
 }
@@ -938,6 +1283,8 @@ func handle(_ c: [String: Any]) {
     case "start":
         let w = Int(num(c["w"])), h = Int(num(c["h"])), fps = Int(num(c["fps"]))
         if let br = c["br"] as? NSNumber { capture.enc.bitrate = br.intValue }
+        let modes = !(c["nomodes"] as? Bool ?? false) // tailreach only (a debug switch)
+        capture.q.async { capture.damage.on = modes }
         let localCursor = c["localCursor"] as? Bool ?? false
         let viewer = c["viewer"] as? String ?? "a device"
         let guest = c["guest"] as? String ?? "" // set by tailreach only, never by the viewer
@@ -959,7 +1306,7 @@ func handle(_ c: [String: Any]) {
             await capture.start(maxW: max(320, w), maxH: max(240, h), fps: (10...120).contains(fps) ? fps : 60,
                                 cursor: !localCursor, display: display, hevc: c["codec"] as? String == "hevc",
                                 sound: c["audio"] as? Bool ?? false, ltr: c["ltr"] as? Bool ?? false,
-                                layers: c["layers"] as? Bool ?? false,
+                                layers: c["layers"] as? Bool ?? false, tiles: c["tiles"] as? Bool ?? false,
                                 scale: scaleFactor(num(c["scale"])))
         }
     case "watchers": // sent by tailreach only (never forwarded from a viewer): how many watch alongside
@@ -975,6 +1322,9 @@ func handle(_ c: [String: Any]) {
     case "kf": capture.requestKeyframe()
     case "ltrack": capture.ackLTR(Int(num(c["tok"])))
     case "ltrfix": capture.repairLoss()
+    case "tilecredit": capture.tileCredit(Int(num(c["bytes"]))) // tailreach only (never forwarded from a viewer)
+    case "tilereset": capture.resendTiles()                      // tailreach only, on the viewer's ask
+    case "tiles": if c["on"] as? Bool == false { capture.stopTiles() } // tailreach only
     case "resend": capture.resendConfig()
     case "displays": DispatchQueue.main.async { sendDisplays() }
     case "diag":
