@@ -20,7 +20,7 @@ func dlog(format string, args ...any) {
 func DebugBuild() bool { return debugLog }
 
 // debugOff reports whether a debug build was started with one of its stream features
-// switched off, to compare runs: TAILREACH_OFF=pace,hold,startrate,modes (comma-separated).
+// switched off, to compare runs: TAILREACH_OFF=pace,hold,startrate,modes,twcc (comma-separated).
 // Set it for the login item with `launchctl setenv TAILREACH_OFF pace` and restart it.
 // Always false in a normal build.
 func debugOff(feature string) bool {

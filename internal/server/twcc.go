@@ -53,7 +53,13 @@ func (r *twccRecorder) BindLocalStream(info *interceptor.StreamInfo, w intercept
 		if ext := h.GetExtension(uint8(id)); len(ext) >= 2 {
 			seq := uint16(ext[0])<<8 | uint16(ext[1])
 			r.s.twccMu.Lock()
-			r.s.twccSent[seq%uint16(len(r.s.twccSent))] = twccSend{seq, time.Now(), true}
+			// A resend carries its packet's number again: keep the first send time. With the
+			// resend's (a round trip later) a copy that did arrive, late or reordered, read
+			// a round trip too fast; that sample set the floor, and every honest one after it
+			// read as a queue (measured: 257 ms at a 250 ms round trip, rate stuck at 500 kbit/s).
+			if old := &r.s.twccSent[seq%uint16(len(r.s.twccSent))]; !(old.set && old.seq == seq && time.Since(old.at) < twccResendKeep) {
+				*old = twccSend{seq, time.Now(), true}
+			}
 			r.s.twccMu.Unlock()
 		}
 		return w.Write(h, payload, a)
@@ -119,6 +125,22 @@ func (s *rtcSession) onTWCC(fb *rtcp.TransportLayerCC) bool {
 			best = v
 		}
 	}
+	if debugLog && s.twccLogged < 40 {
+		s.twccLogged++
+		arr := twccArrivals(fb)
+		dlog("twcc #%d: ref %d, %d arrivals, best %d ms (first seq %d at %d µs, last at %d µs)", fb.FbPktCount, fb.ReferenceTime, len(arr), best,
+			fb.BaseSequenceNumber, func() int64 {
+				if len(arr) > 0 {
+					return arr[0].us
+				}
+				return 0
+			}(), func() int64 {
+				if len(arr) > 0 {
+					return arr[len(arr)-1].us
+				}
+				return 0
+			}())
+	}
 	s.twccMu.Unlock()
 	if best < 0 {
 		return false
@@ -136,3 +158,7 @@ func (s *rtcSession) onTWCC(fb *rtcp.TransportLayerCC) bool {
 // A rise in the transport-cc queue reading this big between two feedback messages wakes the
 // rate controller at once (ratectl's own threshold for a sudden capacity drop).
 const twccJump = 150
+
+// A packet number seen again this soon is a resend, not the ring wrapping round (4096
+// numbers last well over this even at 50 Mbit/s).
+const twccResendKeep = 2 * time.Second

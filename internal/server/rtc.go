@@ -109,9 +109,10 @@ type rtcSession struct {
 	noRef   [4096]seqMark // recent packets, by sequence number: was their frame one nothing refers to?
 	ltrOn   atomic.Bool   // the viewer repairs losses itself (direct video + LTR): keyframe requests from its <video> are ignored
 
-	sendq   chan pacedFrame // frames waiting for the pacer (sendLoop)
-	prodBps atomic.Int64    // what the encoder actually produced lately, bit/s (paceBps)
-	backlog atomic.Int64    // bytes queued for the pacer and not yet sent
+	sendq      chan pacedFrame // frames waiting for the pacer (sendLoop)
+	twccLogged int             // debug: feedback messages logged so far
+	prodBps    atomic.Int64    // what the encoder actually produced lately, bit/s (paceBps)
+	backlog    atomic.Int64    // bytes queued for the pacer and not yet sent
 }
 
 // Keyframes are expensive; heavy loss can ask for one per packet. One per this long is the
@@ -713,7 +714,7 @@ func (s *rtcSession) queueMs() int64 {
 		return ratectl.QueueSevere + 1
 	}
 	q := s.floor.Queue(time.Now())
-	if time.Since(s.lastTWCC) < time.Second {
+	if time.Since(s.lastTWCC) < time.Second && !debugOff("twcc") {
 		q = max(q, s.twccFloor.Queue(time.Now())) // the fresher, per-packet reading, when the browser sends it
 	}
 	return q

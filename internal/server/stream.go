@@ -446,6 +446,10 @@ func (a *app) relayStream(w http.ResponseWriter, r *http.Request) {
 				q = b // frames are waiting on our side faster than they can go: as good as a queue on the path
 			}
 			br := ctl.Step(ratectl.Sample{Now: time.Now(), QueueMs: q, Loss: loss, SentBps: sentBps, RTTMs: s.baseRTT.Load()})
+			if debugLog && i%4 == 0 && !urgent {
+				dlog("ctl: queue %d ms, loss %.1f%%, base rtt %d ms, sent %d kbps → rate %d kbps (good %d)",
+					q, loss*100, s.baseRTT.Load(), sentBps/1000, br/1000, ctl.Good/1000)
+			}
 			s.rateBps.Store(br)
 			// A deep queue (or no probe replies at all): hold off encoding until it drains.
 			// Frames made now would only wait behind it and arrive late; skipped before the
