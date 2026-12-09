@@ -40,7 +40,7 @@ func sendTime(s *rtcSession, bytes int, unpaced bool) time.Duration {
 	}
 	start := time.Now()
 	s.backlog.Add(int64(size))
-	s.sendq <- pacedFrame{pkts, unpaced}
+	s.sendq <- pacedFrame{pkts: pkts, unpaced: unpaced}
 	for s.backlog.Load() > 0 {
 		time.Sleep(100 * time.Microsecond)
 	}
@@ -105,7 +105,7 @@ func TestPacerFollowsEncoder(t *testing.T) {
 		s.noteProduced(32_000, time.Now())
 		s.mu.Unlock()
 		s.backlog.Add(32_000)
-		s.sendq <- pacedFrame{pkts, false}
+		s.sendq <- pacedFrame{pkts: pkts}
 		time.Sleep(16 * time.Millisecond)
 	}
 	start := time.Now()

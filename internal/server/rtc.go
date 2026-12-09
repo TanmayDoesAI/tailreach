@@ -97,7 +97,7 @@ type rtcSession struct {
 	lastKF    time.Time
 	lastFix   time.Time // last loss repair the viewer asked for (lost)
 	kfBytes   int       // size of the last keyframe: how long the next one will take to send
-	keySent   bool      // the connection's first keyframe has gone out
+	keySent   time.Time // when the connection's first keyframe went out (zero: not yet)
 	prodAt    time.Time // start of the current produced-rate window
 	prodBytes int64     // bytes the encoder produced in it
 
@@ -136,12 +136,18 @@ const refreshEvery = 100 * time.Millisecond
 // Mbit/s for the first second, as on main), and paced at the 12 Mbit/s floor every frame
 // of that second queued behind the last: 150-230 ms late (streambench S0, on a Mac).
 // On a congested path the output follows the target anyway, so this changes nothing there.
+// Until the first reading (prodWindow) the pace is at least paceStart: measured, the first
+// 80 ms of a connection held a second keyframe and 40-55 KB frames at 60 fps, and paced at
+// the 12 Mbit/s floor they queued up to 176 ms. Main sends all of it unpaced.
 const (
 	paceFactor = 2.5
 	paceMin    = 12_000_000 // bit/s: a keyframe at a low rate still arrives within a few hundred ms
 	paceBurst  = 10 * 1200  // bytes: ten full packets
 	prodFactor = 1.25
 	prodWindow = 250 * time.Millisecond
+	paceStart  = 40_000_000 // bit/s, until the encoder's output has been measured
+
+	startKeysUnpaced = time.Second
 )
 
 // frameInfo is the helper's note on a frame (type 5): its LTR token and flags.
@@ -180,6 +186,8 @@ func (s *rtcSession) droppable(seq uint16) bool {
 type pacedFrame struct {
 	pkts    []*rtp.Packet
 	unpaced bool
+	at      time.Time // when it was queued (debug: the connection's first seconds are logged)
+	key     bool
 }
 
 // newRTC answers the browser's offer, with HEVC video if hevc (the viewer asked for it,
@@ -425,8 +433,12 @@ func (s *rtcSession) writeFrame(msg []byte) error {
 	if !s.started {
 		s.started, s.basePTS = true, pts
 	}
-	first := key && !s.keySent // the frame the viewer can start from
-	s.keySent = s.keySent || key
+	// The frame the viewer can start from, and any other keyframe in the first second (a
+	// warm capture sends a fresh one, and the new connection asks for another 20-30 ms later).
+	first := key && (s.keySent.IsZero() || time.Since(s.keySent) < startKeysUnpaced)
+	if key && s.keySent.IsZero() {
+		s.keySent = time.Now()
+	}
 	ts := s.baseRTP + uint32((pts-s.basePTS)*90/1000) // wraps naturally
 	if pts < s.basePTS || (ts-s.lastRTP > 1<<31 && s.lastRTP != 0) {
 		ts = s.lastRTP + 1 // never step backwards
@@ -479,7 +491,7 @@ func (s *rtcSession) writeFrame(msg []byte) error {
 	s.mu.Unlock()
 	s.backlog.Add(int64(size))
 	select {
-	case s.sendq <- pacedFrame{pkts, first}:
+	case s.sendq <- pacedFrame{pkts, first, time.Now(), key}:
 	case <-s.done:
 	}
 	return nil
@@ -549,6 +561,7 @@ func (s *rtcSession) sendLoop() {
 	noPace := debugOff("pace")
 	var tokens float64 = paceBurst // bytes that may go now
 	last := time.Now()
+	var began time.Time // first frame: its first seconds are logged (debug builds)
 	for {
 		var f pacedFrame
 		select {
@@ -574,11 +587,28 @@ func (s *rtcSession) sendLoop() {
 				dlog("webrtc write: %v", err)
 			}
 		}
+		if debugLog && !f.at.IsZero() {
+			if began.IsZero() {
+				began = f.at
+			}
+			if f.at.Sub(began) < 3*time.Second {
+				size := 0
+				for _, p := range f.pkts {
+					size += len(p.Payload)
+				}
+				dlog("pace +%dms: %d KB key=%v unpaced=%v left after %d ms, pace %.0f Mbit/s, encoder target %d kbit/s",
+					f.at.Sub(began).Milliseconds(), size>>10, f.key, f.unpaced, time.Since(f.at).Milliseconds(), s.paceBps()/1e6, s.rateBps.Load()/1000)
+			}
+		}
 	}
 }
 
 func (s *rtcSession) paceBps() float64 {
-	return max(paceMin, paceFactor*float64(s.rateBps.Load()), prodFactor*float64(s.prodBps.Load()))
+	prod := float64(s.prodBps.Load())
+	if prod == 0 {
+		prod = paceStart / prodFactor
+	}
+	return max(paceMin, paceFactor*float64(s.rateBps.Load()), prodFactor*prod)
 }
 
 // noteProduced counts what the encoder handed over, for paceBps. Called with s.mu held.
