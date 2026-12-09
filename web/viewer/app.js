@@ -582,6 +582,13 @@ function stopRTC(tellServer, keepPicture = false) {
 // hidden: its decoder notices lost frames and asks the Mac for a keyframe, which reaches
 // ours too.
 let directDec = null, directWorker = null, directOn = false, directKey = true, directAsked = 0;
+let directBehind = 0;     // when the decoder's queue last got long, or 0
+function askKeyframe() {
+  const now = performance.now();
+  if (now - directAsked < 1000) return;
+  directAsked = now;
+  send({ t: 'kf' });
+}
 let directCfg = null;    // the decoder setup this browser takes, or null: no direct video
 let directFed = 0, directLastOut = 0;   // frames given to the decoder since it last gave one back, and when that was
 let directErrors = [];   // recent decoder failures; too many and this session goes back to <video>
@@ -864,14 +871,25 @@ function directDecode({ data, key, ts }) {
   }
   if (!directDec) {
     // Joined mid-stream (the transform starts a moment after the video): ask for a keyframe.
-    if (!key) { if (performance.now() - directAsked > 1000) { directAsked = performance.now(); send({ t: 'kf' }); } return; }
+    if (!key) return askKeyframe();
     directDec = new VideoDecoder({ output: directFrame, error: directFailed });
     directDec.configure(directCfg);
     directFed = 0; directLastOut = performance.now();
   }
-  if (directKey && !key) return;
-  // A device that can't keep up skips ahead instead of falling behind.
-  if (directDec.decodeQueueSize > 3 && !key) { directKey = true; tagReset(); send({ t: 'kf' }); return; }
+  // Waiting for a keyframe: keep asking. The Mac turns down a request that comes just after a
+  // keyframe it sent, so asking only once could leave the picture still until its next one.
+  if (directKey && !key) return askKeyframe();
+  // A device that can't keep up skips ahead instead of falling behind. A big keyframe takes
+  // a phone a moment to decode and frames queue behind it: only a backlog that lasts counts.
+  if (directDec.decodeQueueSize > 3 && !key) {
+    const now = performance.now();
+    directBehind ||= now;
+    if (now - directBehind > 300) {
+      dlog('decoder behind by', directDec.decodeQueueSize, 'frames: skipping to a keyframe');
+      directBehind = 0; directKey = true; tagReset();
+      return askKeyframe();
+    }
+  } else directBehind = 0;
   directKey = false;
   directDec.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: Math.round(ts / 0.09), data }));
   directFed++;
