@@ -26,7 +26,7 @@ import (
 )
 
 // Version is this build's version.
-const Version = "0.2.3"
+const Version = "0.3.0"
 
 type options struct {
 	name          string
